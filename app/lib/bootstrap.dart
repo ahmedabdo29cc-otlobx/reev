@@ -1,0 +1,542 @@
+import 'dart:async';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart' hide Row;
+import 'package:reev_composer/reev_composer.dart';
+import 'package:reev_design/reev_design.dart';
+import 'package:reev_session_pane/reev_session_pane.dart'
+    show AccessModeDropdown, AccessModeTrigger, ApprovalMode, PaneStrings;
+import 'package:reev_state/reev_state.dart';
+
+
+import 'app.dart';
+import 'shell/plugins/plugin_pane_host.dart';
+import 'shell/plugins/plugins_hub.dart';
+import 'l10n/app_localization.dart';
+import 'shell/db_profile_hub.dart';
+import 'router.dart';
+import 'screens/connect_screen.dart';
+import 'screens/active_composer_base.dart';
+import 'shell/no_model_banner.dart';
+import 'shell/model_registry_hub.dart';
+import 'shell/host_services.dart' show hostRpcProvider;
+import 'shell/all_files_access.dart';
+import 'screens/home_screen.dart';
+import 'shell/access_mode.dart';
+import 'shell/background_notifier.dart' show runtimeRestartProvider;
+import 'shell/app_state.dart';
+import 'shell/subagent_limits.dart';
+import 'shell/hub_error_text.dart';
+import 'shell/connection.dart';
+import 'shell/hub_boot.dart';
+import 'shell/connection_store.dart';
+import 'shell/runtime_status.dart';
+import 'shell/runtime_start_failed.dart';
+import 'shell/demo.dart';
+import 'shell/markdown_context.dart';
+import 'shell/services.dart';
+import 'shell/side_pane_tabs.dart';
+import 'shell/slots.dart';
+
+/// What a live connection provides: provider overrides for the transport and
+/// composer, and the workspace list source.
+class ConnectedEnv {
+  const ConnectedEnv(
+      {required this.overrides, required this.listWorkspaces, this.listProjects, this.dispose});
+  final List<Override> overrides;
+  final Future<WorkspaceList> Function() listWorkspaces;
+  final Future<List<ProjectEntry>> Function()? listProjects;
+  final void Function()? dispose;
+}
+
+typedef EnvFactory = ConnectedEnv Function(HubConnection c);
+
+/// Builds the real WS env. The dart:io connector is passed in from main.dart
+/// so this file (and tests) stay free of dart:io.
+EnvFactory wsEnvFactory(WsConnector connector) => (c) {
+      final client = ReevWsClient(
+          ReevWsConfig(uri: c.uri, token: c.token, clientId: c.clientId, origin: c.origin),
+          connector: connector);
+      final transport = ReevWsConversationTransport(client);
+      final api = ReevWorkspaceApi(transport);
+      final registry = AttachmentRegistry();
+      return ConnectedEnv(
+        overrides: [
+          ...reevTransportOverrides(
+            transport: transport,
+            attachments: registry,
+            workspaceId: () => _activeWorkspaceId,
+          ),
+          zcodeSessionApiProvider.overrideWithValue(ZcodeSessionApi(client)),
+          // Hub-backed sessions index (conversation wire, sessions-index topic);
+          // demo mode overrides this with DemoSessionsIndex instead.
+          sessionsIndexTransportProvider
+              .overrideWithValue(WsSessionsIndexTransport(client)),
+        ],
+        listWorkspaces: api.listWorkspaces,
+        listProjects: api.listProjects,
+      );
+    };
+
+String? _activeWorkspaceId;
+
+/// Top of the app: no saved connection shows the connect screen; a saved one
+/// builds the transport, loads the workspace list (ns 'mobile', persisted
+/// clientId, host from the workspace) and mounts the app with the home hero.
+class ReevBootstrap extends StatefulWidget {
+  const ReevBootstrap(
+      {super.key,
+      required this.repo,
+      required this.envFactory,
+      this.initialConnection,
+      this.embeddedStarter,
+      this.embeddedReset,
+      this.tableSaver});
+  final TableSaver? tableSaver;
+  final ConnectionRepository repo;
+  final EnvFactory envFactory;
+
+  /// In-process hub connection (Android embedded build). When set it wins
+  /// over the saved connection; it is per-launch and never persisted.
+  final HubConnection? initialConnection;
+
+  /// Starts (or restarts) the embedded hub and returns a fresh connection, or
+  /// null. Used to reconnect after the foreground service was idle-stopped.
+  final Future<HubConnection?> Function()? embeddedStarter;
+
+  /// Stops the hub and wipes local data (see ReevRuntimeChannel.resetLocalState).
+  final Future<bool> Function()? embeddedReset;
+  @override
+  State<ReevBootstrap> createState() => _ReevBootstrapState();
+}
+
+class _ReevBootstrapState extends State<ReevBootstrap> {
+  HubConnection? _conn;
+  ConnectedEnv? _env;
+
+  @override
+  void initState() {
+    super.initState();
+    _embedded = !kReevDemo && widget.initialConnection != null;
+    // A FAILED embedded start never adopts the saved connection: that silently
+    // pointed the app at a stale endpoint. It shows the failed state instead.
+    _use(kReevDemo
+        ? demoConnection
+        : (widget.initialConnection ??
+            (embeddedStartError.value != null ? null : widget.repo.load())));
+  }
+
+  bool _embedded = false;
+  bool _restarting = false;
+
+  /// Idle-stop recovery: start the service again, then swap the connection.
+  /// A changed port/token re-keys the ProviderScope below. Failure falls back
+  /// to the failed-start panel (never the saved connection).
+  Future<void> _restartEmbedded() async {
+    final starter = widget.embeddedStarter;
+    if (starter == null || _restarting || !mounted) return;
+    _restarting = true;
+    try {
+      final c = await starter();
+      if (!mounted) return;
+      setState(() {
+        _embedded = c != null;
+        _use(c ?? (embeddedStartError.value != null ? null : widget.repo.load()));
+      });
+    } finally {
+      _restarting = false;
+    }
+  }
+
+  Future<void> _resetLocal() async {
+    final reset = widget.embeddedReset;
+    var ok = false;
+    try {
+      ok = reset != null && await reset();
+    } catch (_) {}
+    if (!mounted) return;
+    if (!ok) {
+      embeddedStartError.value = 'reset failed';
+      setState(() => _use(null));
+      return;
+    }
+    widget.repo.clear();
+    await _restartEmbedded();
+  }
+
+  void _use(HubConnection? c) {
+    _env?.dispose?.call();
+    _conn = c;
+    _env = c == null ? null : (kReevDemo ? demoEnv() : widget.envFactory(c));
+  }
+
+  @override
+  void dispose() {
+    _env?.dispose?.call();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final env = _env;
+    if (env == null) {
+      return _ConnectHost(
+        clientId: widget.repo.clientId(),
+        startError: embeddedStartError.value,
+        onRetry: _restartEmbedded,
+        onReset: _resetLocal,
+        onConnect: (c) {
+          widget.repo.save(c);
+          setState(() {
+            _embedded = false;
+            _use(c);
+          });
+        },
+      );
+    }
+    return ProviderScope(
+      key: ValueKey('${_conn!.uri}|${_conn!.token}'),
+      overrides: [
+        ...env.overrides,
+        runtimeRestartProvider.overrideWith((ref) =>
+            _embedded && widget.embeddedStarter != null
+                ? _restartEmbedded
+                : null),
+        // Plugin pane: real hub IO (ext delta-30/32/35).
+        pluginResourceLoaderProvider.overrideWith(
+            (ref) => ref.watch(realPluginResourceLoaderProvider)),
+        pluginInstallRunnerProvider.overrideWith(
+            (ref) => ref.watch(realPluginInstallRunnerProvider)),
+        pluginBridgeSinkProvider.overrideWith(
+            (ref) => ref.watch(realPluginBridgeSinkProvider)),
+        pluginBeginAuthProvider.overrideWith(
+            (ref) => ref.watch(realPluginBeginAuthProvider)),
+        pluginAuthStatusProvider.overrideWith(
+            (ref) => ref.watch(realPluginAuthStatusProvider)),
+        pluginCompleteAuthProvider.overrideWith(
+            (ref) => ref.watch(realPluginCompleteAuthProvider)),
+        if (!kReevDemo) mentionCatalogProvider.overrideWith((ref) => ref.watch(sessionMentionCatalogProvider)),
+        // Composer model picker lists the provider registry (custom
+        // providers included), not only the session's settings catalog.
+        modelCatalogProvider.overrideWith((ref) =>
+            ref.watch(registryModelCatalogProvider).valueOrNull ??
+            const ModelCatalog([], [])),
+        // Composer reads the same orphaned-turn verdict as the session pane:
+        // once a turn is settled, Stop, the queue hint and routing go idle.
+        runSettledProvider.overrideWith((ref) => (snap) =>
+            composerRunSettled(snap, ref.read(hubBootedAtProvider))),
+        tableSaverProvider.overrideWithValue(widget.tableSaver),
+        kvStoreProvider.overrideWithValue(widget.repo.kv),
+        darkVariantProvider.overrideWith(
+            (_) => widget.repo.kv.getItem(AppearanceKeys.dark) ?? 'zai-dark'),
+        lightVariantProvider.overrideWith(
+            (_) => widget.repo.kv.getItem(AppearanceKeys.light) ?? 'zai-light'),
+        themeModeProvider.overrideWith((_) => ReevThemeMode.values.firstWhere(
+            (m) => m.name == widget.repo.kv.getItem(AppearanceKeys.mode),
+            orElse: () => ReevThemeMode.zaiDark)),
+        uiFontSizeProvider.overrideWith(
+            (_) => double.tryParse(widget.repo.kv.getItem(AppearanceKeys.fontSize) ?? '') ?? 14),
+        localeProvider.overrideWith(
+            (_) => Locale(widget.repo.kv.getItem(AppearanceKeys.locale) ?? 'en')),
+        followupModeProvider.overrideWith(
+            (_) => widget.repo.kv.getItem(followupModeKey) ?? 'queue'),
+        subagentMaxConcurrentProvider.overrideWith((_) =>
+            parseSubagentMaxConcurrent(
+                widget.repo.kv.getItem(subagentMaxConcurrentKey))),
+      ],
+      child: _Connected(
+        env: env,
+        onDisconnect: () {
+          widget.repo.clear();
+          // Back to local mode without a relaunch: try the embedded hub; if it
+          // fails the failed-start panel (with the reason) shows instead.
+          if (widget.embeddedStarter != null) {
+            setState(() => _use(null));
+            _restartEmbedded();
+          } else {
+            setState(() => _use(null));
+          }
+        },
+      ),
+    );
+  }
+}
+
+class _ConnectHost extends StatelessWidget {
+  const _ConnectHost(
+      {required this.clientId,
+      required this.onConnect,
+      this.startError,
+      this.onRetry,
+      this.onReset});
+  final String clientId;
+  final void Function(HubConnection) onConnect;
+  final String? startError;
+  final VoidCallback? onRetry;
+  final Future<void> Function()? onReset;
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+        debugShowCheckedModeBanner: false,
+        theme: ReevTheme.zaiLight(),
+        darkTheme: ReevTheme.zaiDark(),
+        themeMode: ThemeMode.dark,
+        locale: AppL10n.defaultLocale,
+        supportedLocales: AppL10n.supportedLocales,
+        localizationsDelegates: AppL10n.delegates,
+        home: Scaffold(
+            body: Column(children: [
+          if (startError != null && onRetry != null && onReset != null)
+            RuntimeStartFailedPanel(
+                reason: startError!, onRetry: onRetry!, onReset: onReset!),
+          Expanded(child: ConnectScreen(clientId: clientId, onConnect: onConnect)),
+        ])),
+      );
+}
+
+enum _Load { loading, ready, failed, empty }
+
+class _Connected extends ConsumerStatefulWidget {
+  const _Connected({required this.env, required this.onDisconnect});
+  final ConnectedEnv env;
+  final VoidCallback onDisconnect;
+  @override
+  ConsumerState<_Connected> createState() => _ConnectedState();
+}
+
+class _ConnectedState extends ConsumerState<_Connected> {
+  _Load _load = _Load.loading;
+  late final _router = buildRouter(initialLocation: _demoInitialLocation);
+
+  /// Demo mode: REEV_DEMO_ROUTE picks the first screen (emulator a11y runs).
+  static String get _demoInitialLocation {
+    if (!kReevDemo) return Routes.home;
+    return switch (kReevDemoRoute) {
+      'settings' => Routes.settings,
+      'diff' => Routes.diff('parser.dart'),
+      'review' => Routes.review(demoTurnId, sessionId: demoSessionId),
+      'session' => Routes.session(demoSessionId),
+      'files' || 'git' || 'sidebar' => Routes.home,
+      _ => Routes.session(demoSessionId),
+    };
+  }
+
+  void _applyDemoRoute() {
+    if (!kReevDemo) return;
+    // Demo slash catalog: bare "/" lists commands, "$" lists skills.
+    ref
+        .read(workspaceConfigProvider(const WorkspaceKey('/demo')).notifier)
+        .setSlashCommands(const [
+      {'name': 'clear', 'description': 'Clear the conversation'},
+      {'name': 'compact', 'description': 'Compact the context'},
+      {'name': 'model', 'description': 'Switch model', 'inputHint': '<name>'},
+      {
+        'name': 'review',
+        'description': 'Review pending changes',
+        'kind': 'skill',
+        'path': '/demo/skills/review.md'
+      },
+    ]);
+    final n = ref.read(chromeProvider.notifier);
+    final tabs = ref.read(paneTabsProvider.notifier);
+    switch (kReevDemoRoute) {
+      case 'sidebar':
+        n.toggleSidebar();
+      case 'files':
+        n.toggleSidePane();
+        tabs.open(const PaneTab('demo-files', PaneTabKind.files, 'Files'));
+      case 'git':
+        n.toggleSidePane();
+        tabs.open(const PaneTab('demo-review', PaneTabKind.review, 'Git'));
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_fetch());
+  }
+
+  String? _savedWorkspace() {
+    try {
+      final v = ref.read(kvStoreProvider).getItem(activeWorkspaceKey);
+      return v == null || v.isEmpty ? null : v;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Active folder persisted host side (access/getActiveWorkspace); null when
+  /// unset or the hub lacks the command (the kv key is the fallback).
+  Future<String?> _hostActiveWorkspace() async {
+    try {
+      final r = await ref.read(hostRpcProvider)?.call('host/access/getActiveWorkspace', {});
+      final v = r is Map ? (r['path'] ?? r['activeWorkspace']) : r;
+      final p = v is Map ? v['path'] : v;
+      return p is String && p.isNotEmpty ? p : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _fetch() async {
+    setState(() => _load = _Load.loading);
+    try {
+      final list = await widget.env.listWorkspaces();
+      if (!mounted) return;
+      if (list.workspaces.isEmpty) {
+        setState(() => _load = _Load.empty);
+        return;
+      }
+      ref.read(workspaceEntriesProvider.notifier).state = list.workspaces;
+      try {
+        // Projects are optional: a hub without the RPC leaves the flat list.
+        ref.read(projectEntriesProvider.notifier).state =
+            await widget.env.listProjects?.call() ?? const [];
+      } catch (_) {
+        ref.read(projectEntriesProvider.notifier).state = const [];
+      }
+      if (!mounted) return;
+      final entry = list.workspaces.firstWhere(
+          (w) => w.workspaceKey == list.activeWorkspaceKey,
+          orElse: () => list.workspaces.first);
+      _activeWorkspaceId = entry.workspaceKey;
+      ref.read(activeWorkspaceIdProvider.notifier).state = entry.workspaceKey;
+      // A folder the user picked last time wins over the hub's default.
+      final saved = await _hostActiveWorkspace() ?? _savedWorkspace();
+      ref.read(activeComposerBaseProvider.notifier).state =
+          (workspace: WorkspaceKey(saved ?? entry.workspacePath, identity: entry.workspaceIdentity ?? '', authority: entry.host), scope: ComposerScope('mobile', entry.host, null));
+      _applyDemoRoute();
+      // The engine does not persist the subagent cap: push the app's value.
+      if (!kReevDemo) unawaited(pushSubagentLimits(ref));
+      if (!kReevDemo) {
+        ref.read(allFilesAccessWatcherProvider);
+        unawaited(maybePromptAllFiles(ref));
+      }
+      setState(() => _load = _Load.ready);
+    } catch (_) {
+      if (mounted) setState(() => _load = _Load.failed);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => ReevApp(
+        router: _router,
+        slots: ReevSlots(
+          home: (c) => _HomeHero(
+            load: _load,
+            onRetry: _fetch,
+            onDisconnect: widget.onDisconnect,
+          ),
+        ),
+      );
+}
+
+/// kv key of the folder the user picked (survives relaunch).
+const activeWorkspaceKey = 'reev.activeWorkspacePath';
+
+class _HomeHero extends ConsumerWidget {
+  const _HomeHero({required this.load, required this.onRetry, required this.onDisconnect});
+  final _Load load;
+  final VoidCallback onRetry;
+  final VoidCallback onDisconnect;
+
+  /// Draft-path access mode (user ruling 7:34): keep the choice locally and
+  /// send switchCollaborationMode on the prewarmed draft session once it
+  /// reports a revision (CAS command).
+  void _applyDraftMode(BuildContext context, WidgetRef ref, ApprovalMode m) {
+    ref.read(draftAccessModeProvider.notifier).state = m;
+    final sid = ref.read(draftSessionProvider).valueOrNull;
+    final t = ref.read(conversationTransportProvider);
+    if (sid == null || t is! ReevWsConversationTransport) return;
+    final rev = ref.read(conversationProvider(sid)).snapshot?.revision;
+    if (rev == null) return; // no snapshot yet: local choice stands
+    t.sendCommand(
+      type: 'switchCollaborationMode',
+      sessionId: sid,
+      payload: {'mode': accessModeId(m)},
+      baseRevision: rev,
+      commandId: newCommandId(),
+    ).then((ack) {
+      // A hub that has not implemented the command yet rejects it: toast,
+      // keep the local (optimistic) choice, never an unhandled error.
+      if (!ack.isAdmitted && ack.status != 'noop' && context.mounted) {
+        ReevToaster.show(context,
+            message: hubErrorCodeText(
+                context, ack.reasonCode ?? ack.status,
+                fallback: context.r.cmdNotSupportedYet),
+            kind: ReevToastKind.warning);
+      }
+    }).ignore();
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final base = ref.watch(activeComposerBaseProvider);
+    if (base != null) {
+      final draftSid = ref.watch(draftSessionProvider).valueOrNull;
+      return Stack(children: [
+        Positioned.fill(child: _homeScreen(context, ref, base, draftSid)),
+        PositionedDirectional(
+          start: 0,
+          end: 0,
+          top: MediaQuery.paddingOf(context).top + 64,
+          child: const NoModelBanner(),
+        ),
+      ]);
+    }
+    return HomeStatus(
+        loading: load == _Load.loading,
+        empty: load == _Load.empty,
+        onRetry: onRetry,
+        onDisconnect: onDisconnect);
+  }
+
+  Widget _homeScreen(BuildContext context, WidgetRef ref,
+      ({WorkspaceKey workspace, ComposerScope scope}) base, String? draftSid) {
+    {
+      return HomeScreen(
+        // Header "new task" on home bumps the reset counter: recreate the
+        // composer from the cleared draft.
+        key: ValueKey('home.reset.${ref.watch(homeDraftResetProvider)}'),
+        composerKey: ComposerKey(base.workspace, base.scope, draftSid),
+        // Original mobile flow: first send from home opens the new task.
+        onSent: (sid) {
+          if (sid != null) context.push(Routes.session(sid));
+        },
+        // Idle-task suggestion chip opens automations (reference
+        // onOpenAutomations('idle')).
+        onOpenAutomations: () => context.push(Routes.automations),
+        workspaceLabel: base.workspace.path
+            .split('/')
+            .where((x) => x.isNotEmpty)
+            .lastOrNull,
+        onBrowseFolder: () => browseWorkspaceFolder(
+          context: context,
+          ref: ref,
+          onPicked: (path) {
+            ref.read(kvStoreProvider).setItem(activeWorkspaceKey, path);
+            unawaited(Future.sync(() => ref
+                .read(hostRpcProvider)
+                ?.call('host/access/setActiveWorkspace', {'path': path})).catchError((_) => null));
+            ref.read(activeComposerBaseProvider.notifier).state = (
+              workspace: WorkspaceKey(path,
+                  identity: base.workspace.identity,
+                  authority: base.workspace.authority),
+              scope: base.scope,
+            );
+          },
+        ),
+        accessControl: AccessModeDropdown(
+          key: const Key('access-mode'),
+          current: ref.watch(draftAccessModeProvider),
+          twopAvailable: ref.watch(twopAvailableProvider),
+          onSelected: (m) => _applyDraftMode(context, ref, m),
+          tooltip: PaneStrings.of(context).t('mode'),
+          child: AccessModeTrigger(
+              semanticLabel: PaneStrings.of(context).t('mode')),
+        ),
+      );
+    }
+  }
+}

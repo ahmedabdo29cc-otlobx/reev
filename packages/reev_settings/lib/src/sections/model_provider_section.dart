@@ -1,0 +1,2044 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:reev_design/reev_design.dart';
+import 'package:reev_l10n/reev_l10n.dart';
+
+import '../state/settings_state.dart';
+import '../widgets/parts.dart';
+import 'common.dart';
+import 'provider_catalog.dart';
+
+/// Model providers, redesigned to the z.ai reference structure
+/// (packages/ui/src/settings/model-provider-section/, adapted to mobile):
+/// description + refresh + add-provider header, then one card split into a
+/// 56pt provider icon rail (group headers are hidden on mobile in the
+/// reference) and a detail pane. The detail pane keeps every reference
+/// control: editable name, base URL, API format, masked API key with
+/// visibility toggle and "Get API key" link, provider enable/disable,
+/// model discovery, and a sortable model list whose rows carry a context
+/// window badge, enable toggle, edit, test and delete. Add-provider opens
+/// the reference's template picker (official group first, then other
+/// templates, then a custom endpoint). The model editor sheet is the
+/// reference's ProviderModelMetadataDialog: id, display name, context
+/// window, max output tokens, input modalities (text required; output is
+/// text-only), and an advanced section with ordered reasoning levels and a
+/// reasoning parameter mapping.
+///
+/// Reference's smart configuration: there is no key-to-provider
+/// auto-detection surface in the reference. Its mechanism is template
+/// prefill -> API key -> model-list fetch, which is what the picker plus
+/// Discover models build here. Every write goes through optional
+/// SettingsController hooks (`onProvider*`, `onModel*`, `onModelsDiscover`);
+/// without a hook the edit stays local so the screen still works.
+class ModelProviderSection extends StatefulWidget {
+  const ModelProviderSection({super.key, required this.scope});
+  final SectionScope scope;
+  @override
+  State<ModelProviderSection> createState() => _ModelProviderSectionState();
+}
+
+const _formats = <String, String>{
+  'openai-chat-completions': 'Chat',
+  'openai-responses': 'Responses',
+  'anthropic-messages': 'Anthropic',
+  'google-liveapi': 'Google Live',
+};
+
+const _modalities = <String>['text', 'image', 'video', 'audio', 'pdf'];
+
+class _ModelProviderSectionState extends State<ModelProviderSection> {
+  String? _selected;
+  String? _loaded;
+  String _format = 'openai-chat-completions';
+  bool _audio = false;
+  String? _error;
+  bool _busy = false;
+  bool _picker = false;
+  // Create failure, shown in the picker itself (the old card-level _error was
+  // invisible below the fold and showed up later on an unrelated provider).
+  String? _createError;
+  bool _keyVisible = false;
+  final Set<String> _testing = {};
+  String? _testFeedback;
+  bool _testOk = false;
+  // Provider-level connection test: runs against the values in the fields
+  // (unsaved draft included), so it works before the provider has any model.
+  bool _connTesting = false;
+  String? _connFeedback;
+  bool _connOk = false;
+  final _name = TextEditingController();
+  final _url = TextEditingController();
+  final _key = TextEditingController();
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _url.dispose();
+    _key.dispose();
+    super.dispose();
+  }
+
+  SettingsController get _c => widget.scope.c;
+
+  void _load(ProviderItem p) {
+    if (_loaded == p.id) return;
+    _loaded = p.id;
+    _name.text = p.name;
+    _url.text = p.baseUrl;
+    _key.clear();
+    _keyVisible = false;
+    // An unrecognised stored type (e.g. google-liveapi) is kept as is, never
+    // rewritten to Chat: Save writes _format back unchanged.
+    // 'OpenAI' is ProviderItem's constructor default (a label, not a hub
+    // type), so it and an empty value map to Chat.
+    _format = p.apiFormat.isEmpty || p.apiFormat == 'OpenAI'
+        ? 'openai-chat-completions'
+        : p.apiFormat;
+    _audio = p.audioTranscription;
+    _error = null;
+  }
+
+  void _mutateProvider(String id, ProviderItem Function(ProviderItem) f) {
+    _c.update((s) {
+      s.providers = [for (final p in s.providers) if (p.id == id) f(p) else p];
+    });
+  }
+
+  Future<void> _run(Future<String?> Function()? hook, void Function() local) async {
+    if (hook == null) {
+      local();
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    final err = await hook();
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _error = err;
+    });
+  }
+
+  String _initials(String name) {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return '?';
+    return trimmed.characters.first.toUpperCase();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l = widget.scope.l;
+    final c = context.colors;
+    final providers = _c.providers;
+    final sel =
+        providers.where((p) => p.id == _selected).firstOrNull ??
+        providers.firstOrNull;
+    if (sel != null && !_picker) _load(sel);
+
+    return SectionStack(
+      children: [
+        ResourceSectionHeader(
+          description: l.settingsModelProviderDescription,
+          actions: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SettingsPillButton(
+                label: l.settingsModelProviderRefresh,
+                icon: Icons.refresh,
+                onPressed: _busy
+                    ? null
+                    : () async {
+                        final hook = _c.onProvidersRefresh;
+                        if (hook == null) return;
+                        setState(() => _busy = true);
+                        await hook();
+                        if (mounted) setState(() => _busy = false);
+                      },
+              ),
+              const SizedBox(width: 8),
+              SettingsPillButton(
+                label: l.settingsModelProviderAdd,
+                icon: Icons.add,
+                primary: true,
+                onPressed: () => setState(() {
+                  _picker = true;
+                  _createError = null;
+                }),
+              ),
+            ],
+          ),
+        ),
+        Container(
+          decoration: BoxDecoration(
+            color: c.card,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: c.border),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: LayoutBuilder(
+            builder: (ctx, cons) {
+              // Reference: icon rail collapses to 56px below md, 224px with
+              // provider names at md and up.
+              final wide = cons.maxWidth >= 620;
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    width: wide ? 200 : 56,
+                    decoration: BoxDecoration(
+                      border: BorderDirectional(
+                        end: BorderSide(color: c.border),
+                      ),
+                    ),
+                    child: _navRail(providers, sel, wide),
+                  ),
+                  Expanded(
+                    child: _picker
+                        ? _templatePicker()
+                        : sel == null
+                        ? SettingsEmpty(
+                            icon: Icons.inventory_2_outlined,
+                            title: l.settingsModelProviderEmptyState,
+                          )
+                        : _detail(sel),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 56pt icon rail (reference: grid-cols-[56px_minmax(0,1fr)] on mobile;
+  /// group headers hidden at that width). Built-in providers form the
+  /// reference's preset group; custom providers are drag-sortable.
+  Widget _navRail(List<ProviderItem> providers, ProviderItem? sel, bool wide) {
+    final c = context.colors;
+    final preset = providers.where((p) => p.builtIn).toList();
+    final custom = providers.where((p) => !p.builtIn).toList();
+
+    Widget avatar(ProviderItem p, bool selected) => Container(
+      width: 40,
+      height: 40,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: selected ? c.selected : c.surface,
+        border: Border.all(
+          color: selected
+              ? c.foregroundSubtle.withValues(alpha: 0.5)
+              : c.border.withValues(alpha: 0.6),
+        ),
+      ),
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Text(
+            _initials(p.name),
+            style: context.typography.base.copyWith(
+              color: c.foreground,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          Positioned(
+            bottom: -1,
+            right: -1,
+            child: SettingsStatusDot(
+              tone: switch (p.status) {
+                ProviderStatus.connected => SettingsTone.green,
+                ProviderStatus.error => SettingsTone.red,
+                ProviderStatus.notConfigured => SettingsTone.subtle,
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+
+    Widget tile(ProviderItem p) {
+      final selected = p.id == sel?.id && !_picker;
+      final content = wide
+          ? Container(
+              constraints: const BoxConstraints(
+                minHeight: ReevSpacing.minTouchTarget,
+              ),
+              padding: const EdgeInsetsDirectional.symmetric(
+                horizontal: 8,
+                vertical: 4,
+              ),
+              decoration: BoxDecoration(
+                color: selected ? c.selected : null,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Row(
+                children: [
+                  avatar(p, selected),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      p.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: context.typography.base.copyWith(
+                        color: c.foreground,
+                        fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          : Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: avatar(p, selected),
+            );
+      return Semantics(
+        button: true,
+        selected: selected,
+        label: p.name,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(wide ? 10 : 20),
+          onTap: () => setState(() {
+            _selected = p.id;
+            _picker = false;
+          }),
+          child: content,
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final p in preset) tile(p),
+          if (preset.isNotEmpty && custom.isNotEmpty)
+            Divider(height: 12, color: c.border),
+          _ReorderColumn(
+            itemCount: custom.length,
+            itemKey: (i) => custom[i].id,
+            itemBuilder: (i) => tile(custom[i]),
+            feedbackWidth: 40,
+            onReorder: (oldIndex, newIndex) {
+              final ids = [for (final p in custom) p.id];
+              final moved = ids.removeAt(oldIndex);
+              ids.insert(newIndex > oldIndex ? newIndex - 1 : newIndex, moved);
+              _c.update((s) {
+                final byId = {for (final p in s.providers) p.id: p};
+                s.providers = [
+                  for (final p in preset) p,
+                  for (final id in ids) byId[id]!,
+                ];
+              });
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _detail(ProviderItem sel) {
+    final l = widget.scope.l;
+    final c = context.colors;
+    final t = context.typography;
+    final editable = !sel.builtIn;
+    final template = _templateFor(sel);
+
+    return Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  sel.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: t.lg.copyWith(
+                    color: c.foreground,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              if (sel.builtIn)
+                Padding(
+                  padding: const EdgeInsetsDirectional.only(end: 8),
+                  child: SettingsBadge(l.settingsPluginPluginsBuiltIn),
+                ),
+              Switch(
+                value: sel.enabled,
+                onChanged: _busy
+                    ? null
+                    : (v) => _run(
+                        _c.onProviderSetEnabled == null
+                            ? null
+                            : () => _c.onProviderSetEnabled!(sel.id, v),
+                        () => _mutateProvider(
+                          sel.id,
+                          (p) => p.copyWith(enabled: v),
+                        ),
+                      ),
+              ),
+            ],
+          ),
+          if (!sel.enabled)
+            Text(
+              l.settingsModelProviderDisabledStatus,
+              style: t.sm.copyWith(color: c.foregroundSubtle),
+            ),
+          const SizedBox(height: 16),
+          _fieldLabel(l.settingsModelProviderName),
+          SettingsTextField(
+            controller: _name,
+            hint: l.settingsModelProviderNamePlaceholder,
+            onChanged: editable ? (_) {} : null,
+          ),
+          const SizedBox(height: 12),
+          _fieldLabel(l.settingsModelProviderBaseUrl),
+          SettingsTextField(
+            controller: _url,
+            hint: l.settingsModelProviderBaseUrlPlaceholder,
+            // Repaint per keystroke: the hint below reads the text.
+            onChanged: editable ? (_) => setState(() {}) : null,
+          ),
+          if (_urlInvalid)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                l.settingsModelProviderBaseUrlInvalid,
+                key: const ValueKey('provider-base-url-invalid'),
+                style: t.sm.copyWith(color: c.destructive),
+              ),
+            ),
+          const SizedBox(height: 12),
+          _fieldLabel(l.settingsModelProviderApiFormat),
+          _FormatPicker(
+            l: l,
+            value: _format,
+            // Unsupported stored type: shown as selected and locked, so a
+            // save cannot silently change how the provider talks to its host.
+            onChanged: editable && _formats.containsKey(_format)
+                ? (v) => setState(() => _format = v)
+                : null,
+          ),
+          const SizedBox(height: 4),
+          Text(
+            l.settingsModelProviderEndpointPath(_formats[_format] ?? _format),
+            style: t.sm.copyWith(color: c.foregroundSubtle),
+          ),
+          if (_format == 'google-liveapi') ...[
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _fieldLabel(l.settingsModelProviderAudioTranscription),
+                      Text(
+                        l.settingsModelProviderAudioTranscriptionHint,
+                        style: t.sm.copyWith(color: c.foregroundSubtle),
+                      ),
+                    ],
+                  ),
+                ),
+                Switch(
+                  key: const ValueKey('audio-transcription'),
+                  value: _audio,
+                  onChanged: editable ? (v) => setState(() => _audio = v) : null,
+                ),
+              ],
+            ),
+          ],
+          const SizedBox(height: 12),
+          _fieldLabel(l.settingsModelProviderApiKey),
+          Stack(
+            alignment: AlignmentDirectional.centerEnd,
+            children: [
+              ReevTextField(
+                controller: _key,
+                hint: sel.apiKeySet
+                    ? '••••••••••••'
+                    : l.settingsModelProviderApiKeyPlaceholder,
+                obscureText: !_keyVisible,
+                mobileInputSafe: false,
+              ),
+              IconButton(
+                icon: Icon(
+                  _keyVisible ? Icons.visibility_off : Icons.visibility,
+                  size: 18,
+                  color: c.foregroundSubtle,
+                ),
+                onPressed: () => setState(() => _keyVisible = !_keyVisible),
+              ),
+            ],
+          ),
+          if (!sel.apiKeySet)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                l.settingsModelProviderApiKeyDisabledHint,
+                style: t.sm.copyWith(color: c.foregroundSubtle),
+              ),
+            ),
+          if (template != null &&
+              template.apiKeyUrl.isNotEmpty &&
+              _c.onLaunchUrl != null)
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: TextButton.icon(
+                onPressed: () => _c.onLaunchUrl!(template.apiKeyUrl),
+                icon: Icon(Icons.open_in_new, size: 15, color: c.primary),
+                label: Text(
+                  l.settingsModelProviderGetApiKey,
+                  style: t.sm.copyWith(color: c.primary),
+                ),
+              ),
+            ),
+          const SizedBox(height: 16),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              SettingsPillButton(
+                label: l.settingsModelProviderSave,
+                primary: true,
+                onPressed: !editable || _busy ? null : () => _save(sel),
+              ),
+              SettingsPillButton(
+                label: _connTesting
+                    ? l.settingsModelProviderTestConnectionRunning
+                    : l.settingsModelProviderTestConnection,
+                icon: Icons.wifi_tethering,
+                onPressed: _busy || _connTesting
+                    ? null
+                    : () => _testConnection(sel),
+              ),
+              SettingsPillButton(
+                label: l.settingsModelProviderDiscover,
+                icon: Icons.travel_explore,
+                onPressed: _busy ? null : () => _discover(sel),
+              ),
+              if (editable && sel.apiKeySet && _c.onProviderRemoveKey != null)
+                SettingsPillButton(
+                  label: l.settingsModelProviderRemoveKey,
+                  icon: Icons.key_off,
+                  destructive: true,
+                  onPressed: _busy || _connTesting ? null : () => _removeKey(sel),
+                ),
+              if (editable)
+                SettingsPillButton(
+                  label: l.settingsModelProviderDelete,
+                  onPressed: _busy ? null : () => _delete(sel),
+                ),
+            ],
+          ),
+          if (_connFeedback != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _connFeedback!,
+              key: const ValueKey('provider-connection-feedback'),
+              style: t.sm.copyWith(
+                color: _connOk ? c.success : c.destructive,
+              ),
+            ),
+          ],
+          if (_error != null) ...[
+            const SizedBox(height: 8),
+            Text(_error!, style: t.sm.copyWith(color: c.destructive)),
+          ],
+          const SizedBox(height: 16),
+          Divider(height: 1, color: c.border),
+          const SizedBox(height: 12),
+          _modelsSection(sel),
+        ],
+      ),
+    );
+  }
+
+  ProviderTemplateItem? _templateFor(ProviderItem p) {
+    final all = _c.providerTemplates ?? providerTemplateCatalog;
+    // Same api type first: Gemini REST and Gemini Live share a host.
+    final catalog = [
+      ...all.where((x) => x.apiFormat == p.apiFormat),
+      ...all.where((x) => x.apiFormat != p.apiFormat),
+    ];
+    for (final tpl in catalog) {
+      if (p.baseUrl.isNotEmpty && p.baseUrl.startsWith(tpl.baseUrl)) {
+        return tpl;
+      }
+      if (tpl.baseUrl.isNotEmpty && tpl.baseUrl.startsWith(p.baseUrl)) {
+        return tpl;
+      }
+    }
+    return null;
+  }
+
+  Widget _fieldLabel(String text) => Padding(
+    padding: const EdgeInsets.only(bottom: 4),
+    child: Text(
+      text,
+      style: context.typography.base.copyWith(
+        color: context.colors.foregroundSubtle,
+      ),
+    ),
+  );
+
+  Future<void> _save(ProviderItem sel) async {
+    // Same normalisation the reference applies before writing (trim, drop
+    // trailing slashes, collapse a doubled scheme://host). The value is not
+    // rejected here: the host stays the authority on what a URL may be.
+    final normalizedUrl = _normalizeBaseUrl(_url.text);
+    if (normalizedUrl != _url.text) {
+      setState(() => _url.text = normalizedUrl);
+    }
+    await _run(
+      _c.onProviderSave == null
+          ? null
+          : () => _c.onProviderSave!(
+              sel.id,
+              ProviderDraft(
+                name: _name.text.trim().isEmpty ? sel.name : _name.text.trim(),
+                baseUrl: normalizedUrl,
+                apiKey: _key.text,
+                apiFormat: _format,
+                audioTranscription: _audio,
+              ),
+            ),
+      () => _mutateProvider(
+        sel.id,
+        (p) => p.copyWith(
+          name: _name.text.trim().isEmpty ? p.name : _name.text.trim(),
+          baseUrl: _url.text.trim(),
+          apiFormat: _format,
+          audioTranscription: _audio,
+          apiKeySet: p.apiKeySet || _key.text.isNotEmpty,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _delete(ProviderItem sel) async {
+    await _run(
+      _c.onProviderDelete == null ? null : () => _c.onProviderDelete!(sel.id),
+      () => _c.update(
+        (s) => s.providers = [for (final p in s.providers) if (p.id != sel.id) p],
+      ),
+    );
+    if (mounted) {
+      setState(() {
+        _loaded = null;
+        _selected = null;
+      });
+    }
+  }
+
+  Widget _modelsSection(ProviderItem sel) {
+    final l = widget.scope.l;
+    final c = context.colors;
+    final t = context.typography;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                l.settingsModelProviderModels,
+                style: t.base.copyWith(color: c.foregroundSubtle),
+              ),
+            ),
+            SettingsPillButton(
+              label: l.settingsModelProviderAddModel,
+              icon: Icons.add,
+              onPressed: _busy ? null : () => _editModel(sel, null),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        if (sel.models.isEmpty)
+          Container(
+            height: 48,
+            padding: const EdgeInsetsDirectional.symmetric(horizontal: 16),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: c.border),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.info_outline, size: 16, color: c.foregroundSubtle),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    l.settingsModelProviderModelsEmpty,
+                    style: t.base.copyWith(color: c.foregroundSubtle),
+                  ),
+                ),
+              ],
+            ),
+          )
+        else
+          Container(
+            decoration: BoxDecoration(
+              color: c.surface,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: c.border),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: _ReorderColumn(
+              itemCount: sel.models.length,
+              itemKey: (i) => sel.models[i],
+              itemBuilder: (i) => _modelRow(sel, sel.models[i]),
+              feedbackWidth: 280,
+              feedbackText: (i) => sel.modelLabels[sel.models[i]] ?? sel.models[i],
+              onReorder: (oldIndex, newIndex) {
+                final ids = [...sel.models];
+                final moved = ids.removeAt(oldIndex);
+                ids.insert(newIndex > oldIndex ? newIndex - 1 : newIndex, moved);
+                _run(
+                  _c.onModelReorder == null
+                      ? null
+                      : () => _c.onModelReorder!(sel.id, ids),
+                  () => _mutateProvider(sel.id, (p) => p.copyWithModels(ids)),
+                );
+              },
+            ),
+          ),
+        if (_testFeedback != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              _testFeedback!,
+              style: t.sm.copyWith(
+                color: _testOk ? c.success : c.destructive,
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _modelRow(ProviderItem sel, String modelId) {
+    final l = widget.scope.l;
+    final c = context.colors;
+    final t = context.typography;
+    final meta = sel.metaFor(modelId);
+    final label = sel.modelLabels[modelId] ?? '';
+    final testing = _testing.contains(modelId);
+
+    return Container(
+      constraints: const BoxConstraints(minHeight: ReevSpacing.minTouchTarget),
+      padding: const EdgeInsetsDirectional.symmetric(
+        horizontal: 12,
+        vertical: 8,
+      ),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: c.border, width: 0.5)),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  label.isNotEmpty ? label : modelId,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: t.base.copyWith(
+                    color: meta.enabled ? c.foreground : c.foregroundSubtle,
+                  ),
+                ),
+                if (label.isNotEmpty)
+                  Text(
+                    modelId,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: t.sm.copyWith(
+                      color: c.foregroundSubtle,
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                if (meta.contextWindow != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: AlignmentDirectional.centerStart,
+                        child: SettingsBadge(
+                          l.settingsModelProviderContextWindowBadgeLabel(
+                            '${meta.contextWindow}',
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (testing)
+            const SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          else ...[
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              tooltip: l.settingsModelProviderTestModel,
+              icon: Icon(Icons.speed, size: 18, color: c.foregroundSubtle),
+              onPressed: _busy ? null : () => _test(sel, modelId),
+            ),
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              tooltip: l.settingsModelProviderEditModel,
+              icon: Icon(Icons.tune, size: 18, color: c.foregroundSubtle),
+              onPressed: _busy ? null : () => _editModel(sel, modelId),
+            ),
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              tooltip: l.settingsModelProviderDelete,
+              icon: Icon(
+                Icons.delete_outline,
+                size: 18,
+                color: c.foregroundSubtle,
+              ),
+              onPressed: _busy ? null : () => _deleteModel(sel, modelId),
+            ),
+          ],
+          Switch(
+            value: meta.enabled,
+            onChanged: _busy
+                ? null
+                : (v) => _run(
+                    _c.onModelSetEnabled == null
+                        ? null
+                        : () => _c.onModelSetEnabled!(sel.id, modelId, v),
+                    () => _mutateProvider(
+                      sel.id,
+                      (p) => p.copyWith(
+                        modelMeta: {
+                          ...p.modelMeta,
+                          modelId: meta.copyWith(enabled: v),
+                        },
+                      ),
+                    ),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _test(ProviderItem sel, String modelId) async {
+    final l = widget.scope.l;
+    final hook = _c.onModelTest;
+    setState(() => _testing.add(modelId));
+    final String? err;
+    if (hook == null) {
+      err = l.settingsModelProviderTestModelProviderUnavailable;
+    } else {
+      err = await hook(sel.id, modelId);
+    }
+    if (!mounted) return;
+    setState(() {
+      _testing.remove(modelId);
+      _testOk = err == null;
+      _testFeedback = err == null
+          ? l.settingsModelProviderTestModelSuccessWithIdentity(
+              sel.name,
+              modelId,
+            )
+          : l.settingsModelProviderTestModelFailedWithIdentity(
+              sel.name,
+              modelId,
+              err,
+            );
+    });
+  }
+
+  Future<void> _deleteModel(ProviderItem sel, String modelId) async {
+    await _run(
+      _c.onModelDelete == null ? null : () => _c.onModelDelete!(sel.id, modelId),
+      () => _mutateProvider(
+        sel.id,
+        (p) => p.copyWithModels([for (final m in p.models) if (m != modelId) m]),
+      ),
+    );
+  }
+
+  Future<void> _editModel(ProviderItem sel, String? modelId) async {
+    final l = widget.scope.l;
+    final result = await showModalBottomSheet<_ModelDraft>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      // A stray tap on the barrier used to close the sheet with a null result:
+      // no write, no message, indistinguishable from a save. The editor now
+      // closes only through Cancel, a successful Save, or a drag down.
+      isDismissible: false,
+      builder: (_) => _ModelEditorSheet(
+        l: l,
+        existing: modelId,
+        initialLabel: modelId == null ? '' : (sel.modelLabels[modelId] ?? ''),
+        initialMeta: modelId == null
+            ? const ProviderModelMeta()
+            : sel.metaFor(modelId),
+      ),
+    );
+    if (result == null || !mounted) return;
+    if (modelId == null) {
+      await _run(
+        _c.onModelAdd == null ? null : () => _c.onModelAdd!(sel.id, result.id),
+        () => _mutateProvider(
+          sel.id,
+          (p) => p.copyWithModels([...p.models, result.id]).copyWith(
+            modelMeta: {...p.modelMeta, result.id: result.meta},
+            modelLabels: {
+              ...p.modelLabels,
+              if (result.label.isNotEmpty) result.id: result.label,
+            },
+          ),
+        ),
+      );
+    } else {
+      await _run(
+        _c.onModelMetaSave == null
+            ? null
+            : () => _c.onModelMetaSave!(sel.id, modelId, result.meta),
+        () => _mutateProvider(
+          sel.id,
+          (p) => p.copyWith(
+            modelMeta: {...p.modelMeta, modelId: result.meta},
+            modelLabels: {
+              ...p.modelLabels,
+              if (result.label.isNotEmpty) modelId: result.label,
+            }..removeWhere(
+                (k, _) => result.label.isEmpty && k == modelId,
+              ),
+          ),
+        ),
+      );
+      if (result.label != (sel.modelLabels[modelId] ?? '') &&
+          _c.onModelLabel != null) {
+        await _c.onModelLabel!(sel.id, modelId, result.label);
+      }
+    }
+  }
+
+  /// Reference: settings/model-provider-section/ProviderDraftSave.ts:14-34.
+  static String _normalizeBaseUrl(String raw) {
+    final normalized = raw.trim().replaceAll(RegExp(r'/+$'), '');
+    if (normalized.isEmpty) return '';
+    final parsed = Uri.tryParse(normalized);
+    if (parsed == null || !(parsed.isScheme('http') || parsed.isScheme('https'))) {
+      return normalized;
+    }
+    final marker = '${parsed.scheme}://${parsed.host}';
+    final duplicateIndex = normalized.indexOf(marker, marker.length);
+    if (duplicateIndex < 0) return normalized;
+    String trimSlashes(String v) => v.replaceAll(RegExp(r'/+$'), '');
+    final first = trimSlashes(normalized.substring(0, duplicateIndex));
+    final second = trimSlashes(normalized.substring(duplicateIndex));
+    return first == second ? first : normalized;
+  }
+
+  /// Inline hint while typing: a value that is not a full http(s) URL. Empty
+  /// is fine (the provider may inherit an endpoint), so it never flags.
+  bool get _urlInvalid {
+    final raw = _url.text.trim();
+    if (raw.isEmpty) return false;
+    final parsed = Uri.tryParse(raw);
+    return !(parsed != null &&
+        (parsed.isScheme('http') || parsed.isScheme('https')) &&
+        parsed.host.isNotEmpty);
+  }
+
+  /// Provider-level connection test. Reuses the discovery path with the values
+  /// in the fields, so it works before any model exists and never needs the
+  /// stored key: a provider that answers with a model list is connected.
+  Future<void> _testConnection(ProviderItem sel) async {
+    final l = widget.scope.l;
+    final draftHook = _c.onModelsDiscoverDraft;
+    final storedHook = _c.onModelsDiscover;
+    setState(() {
+      _connTesting = true;
+      _connFeedback = null;
+    });
+    String? err;
+    if (draftHook == null && storedHook == null) {
+      err = l.settingsModelProviderTestModelProviderUnavailable;
+    } else {
+      try {
+        final list = draftHook != null
+            ? await draftHook(
+                sel.id,
+                ProviderDraft(
+                  name: _name.text.trim(),
+                  baseUrl: _normalizeBaseUrl(_url.text),
+                  apiKey: _key.text,
+                  apiFormat: _format,
+                ),
+              )
+            : await storedHook!(sel.id);
+        if (list == null) {
+          err = l.settingsModelProviderTestModelProviderUnavailable;
+        } else if (list.isEmpty) {
+          err = l.settingsModelProviderTestModelErrorModelNotFound;
+        }
+      } catch (e) {
+        err = e.toString().replaceFirst('Exception: ', '');
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _connTesting = false;
+      _connOk = err == null;
+      _connFeedback = err == null
+          ? l.settingsModelProviderTestConnectionSuccess(sel.name)
+          : l.settingsModelProviderTestConnectionFailed(sel.name, err);
+    });
+  }
+
+  /// Drop the stored key. The host treats an explicit empty apiKey as the
+  /// clear signal, so this is not the same as saving with the field blank.
+  Future<void> _removeKey(ProviderItem sel) async {
+    final hook = _c.onProviderRemoveKey;
+    if (hook == null) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    final err = await hook(
+      sel.id,
+      ProviderDraft(
+        name: _name.text.trim().isEmpty ? sel.name : _name.text.trim(),
+        baseUrl: _normalizeBaseUrl(_url.text),
+        apiFormat: _format,
+        audioTranscription: _audio,
+      ),
+    );
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _error = err;
+      if (err == null) {
+        _key.clear();
+        _keyVisible = false;
+      }
+    });
+    if (err == null) {
+      _mutateProvider(sel.id, (p) => p.copyWith(apiKeySet: false));
+    }
+  }
+
+  Future<void> _discover(ProviderItem sel) async {
+    final l = widget.scope.l;
+    final added = await showModalBottomSheet<List<DiscoveredModelItem>>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => _DiscoverSheet(
+        l: l,
+        fetch: _c.onModelsDiscoverDraft != null
+            ? () => _c.onModelsDiscoverDraft!(
+                sel.id,
+                ProviderDraft(
+                  name: _name.text.trim(),
+                  baseUrl: _url.text.trim(),
+                  apiKey: _key.text,
+                  apiFormat: _format,
+                ),
+              )
+            : _c.onModelsDiscover == null
+            ? null
+            : () => _c.onModelsDiscover!(sel.id),
+      ),
+    );
+    if (added == null || added.isEmpty || !mounted) return;
+    for (final m in added) {
+      if (sel.models.contains(m.id)) continue;
+      // Store the metadata the hub was handed, and only that: a field the
+      // provider did not return keeps ProviderModelMeta's own default rather
+      // than a value we invent (reference: ProviderModelDiscoveryDialog.tsx:
+      // 151-174, conditional spreads).
+      var meta = ProviderModelMeta(
+        contextWindow: m.contextWindow,
+        maxOutputTokens: m.maxOutputTokens,
+      );
+      if (m.inputModalities.isNotEmpty) {
+        meta = meta.copyWith(inputModalities: m.inputModalities.toSet());
+      }
+      await _run(
+        _c.onModelAdd == null ? null : () => _c.onModelAdd!(sel.id, m.id),
+        () => _mutateProvider(
+          sel.id,
+          (p) => p.models.contains(m.id)
+              ? p
+              : p.copyWithModels([...p.models, m.id]).copyWith(
+                  modelMeta: {...p.modelMeta, m.id: meta},
+                ),
+        ),
+      );
+    }
+  }
+
+  /// Reference: ProviderTemplatePicker. Official templates first, then other
+  /// templates, then a custom endpoint. Selecting one creates the provider
+  /// with the template's base URL and API format prefilled; the user then
+  /// enters the API key and discovers models.
+  Widget _templatePicker() {
+    final l = widget.scope.l;
+    final c = context.colors;
+    final t = context.typography;
+    // Host templates whose API type this app cannot speak are not offered.
+    final catalog = [
+      for (final x in _c.providerTemplates ?? providerTemplateCatalog)
+        if (_formats.containsKey(x.apiFormat)) x,
+    ];
+    final official = catalog.where((x) => x.official).toList();
+    final other = catalog.where((x) => !x.official).toList();
+
+    Widget row({
+      required Widget leading,
+      required String title,
+      String? subtitle,
+      required VoidCallback onTap,
+    }) {
+      return Semantics(
+        button: true,
+        label: title,
+        child: InkWell(
+          onTap: _busy ? null : onTap,
+          child: Container(
+            constraints: const BoxConstraints(
+              minHeight: ReevSpacing.minTouchTarget,
+            ),
+            padding: const EdgeInsetsDirectional.symmetric(
+              horizontal: 12,
+              vertical: 8,
+            ),
+            decoration: BoxDecoration(
+              border: Border(bottom: BorderSide(color: c.border, width: 0.5)),
+            ),
+            child: Row(
+              children: [
+                leading,
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: t.base.copyWith(color: c.foreground),
+                      ),
+                      if (subtitle != null)
+                        Text(
+                          subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: t.sm.copyWith(color: c.foregroundSubtle),
+                        ),
+                    ],
+                  ),
+                ),
+                Icon(Icons.chevron_right, size: 18, color: c.foregroundSubtle),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    Widget groupTitle(String text) => Padding(
+      padding: const EdgeInsetsDirectional.fromSTEB(12, 12, 12, 4),
+      child: Text(
+        text,
+        style: t.sm.copyWith(
+          color: c.foregroundSubtle,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (_createError != null)
+          Padding(
+            padding: const EdgeInsetsDirectional.fromSTEB(16, 12, 16, 0),
+            child: Text(
+              l.settingsModelProviderProviderSaveFailure(
+                l.settingsModelProviderAddPureCustom,
+                _createError!,
+              ),
+              style: t.sm.copyWith(color: c.destructive),
+            ),
+          ),
+        Row(
+          children: [
+            IconButton(
+              tooltip: l.settingsModelProviderTemplatePickerBack,
+              icon: Icon(Icons.arrow_back, size: 20, color: c.foreground),
+              onPressed: () => setState(() => _picker = false),
+            ),
+            Expanded(
+              child: Text(
+                l.settingsModelProviderTemplatePickerTitle,
+                style: t.base.copyWith(
+                  color: c.foreground,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        ),
+        if (official.isNotEmpty) ...[
+          groupTitle(l.settingsModelProviderTemplateGroupZhipu),
+          for (final tpl in official)
+            row(
+              leading: _avatar(tpl.name),
+              title: tpl.name,
+              subtitle: tpl.baseUrl,
+              onTap: () => _createFromTemplate(tpl),
+            ),
+        ],
+        // Reference order (ProviderTemplatePicker.tsx): the "other" group
+        // starts with the custom-provider card, then its templates.
+        groupTitle(l.settingsModelProviderTemplateGroupOther),
+        row(
+          leading: CircleAvatar(
+            radius: 16,
+            backgroundColor: c.surface,
+            child: Icon(Icons.add, size: 16, color: c.foregroundSubtle),
+          ),
+          title: l.settingsModelProviderAddPureCustom,
+          subtitle: l.settingsModelProviderBaseUrlPlaceholder,
+          onTap: _createCustom,
+        ),
+        for (final tpl in other)
+          row(
+            leading: _avatar(tpl.name),
+            title: tpl.name,
+            subtitle: tpl.baseUrl,
+            onTap: () => _createFromTemplate(tpl),
+          ),
+      ],
+    );
+  }
+
+  Widget _avatar(String name) => CircleAvatar(
+    radius: 16,
+    backgroundColor: context.colors.surface,
+    child: Text(
+      _initials(name),
+      style: context.typography.sm.copyWith(
+        color: context.colors.foreground,
+        fontWeight: FontWeight.w600,
+      ),
+    ),
+  );
+
+  Future<void> _createFromTemplate(ProviderTemplateItem tpl) async {
+    await _create(
+      ProviderDraft(name: tpl.name, baseUrl: tpl.baseUrl, apiFormat: tpl.apiFormat),
+    );
+  }
+
+  Future<void> _createCustom() => _create(
+    const ProviderDraft(name: '', baseUrl: ''),
+  );
+
+  Future<void> _create(ProviderDraft draft) async {
+    // The hub rejects an empty providerName, so a blank-name draft (pure custom)
+    // gets the localized default; the user renames it on the card afterwards.
+    final named = draft.name.trim().isEmpty
+        ? ProviderDraft(
+            name: widget.scope.l.settingsModelProviderAddPureCustom,
+            baseUrl: draft.baseUrl,
+            apiKey: draft.apiKey,
+            apiFormat: draft.apiFormat,
+            modelId: draft.modelId,
+          )
+        : draft;
+    final hook = _c.onProviderCreate;
+    final before = {for (final p in _c.providers) p.id};
+    setState(() {
+      _busy = true;
+      _createError = null;
+      _error = null;
+    });
+    String? err;
+    if (hook == null) {
+      final id = 'custom-${DateTime.now().microsecondsSinceEpoch}';
+      _c.update((s) {
+        s.providers = [
+          ...s.providers,
+          ProviderItem(
+            id: id,
+            name: named.name,
+            status: ProviderStatus.notConfigured,
+            baseUrl: named.baseUrl,
+            apiFormat: named.apiFormat,
+          ),
+        ];
+      });
+      _selected = id;
+    } else {
+      err = await hook(named);
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      if (err != null) {
+        // Stay in the picker so the failure is on screen.
+        _createError = err;
+        return;
+      }
+      // Select the provider the hub just added (its id is new).
+      final added = _c.providers.where((p) => !before.contains(p.id)).firstOrNull;
+      if (added != null) {
+        _selected = added.id;
+        _loaded = null;
+      }
+      _picker = false;
+    });
+  }
+}
+
+
+/// Intrinsic-dimension-safe reorderable column (ReorderableListView's
+/// shrink-wrapping viewport cannot live inside the card's IntrinsicHeight).
+/// Long-press starts a drag; dropping on another row moves the item before
+/// that row, dropping on the trailing target moves it to the end.
+class _ReorderColumn extends StatefulWidget {
+  const _ReorderColumn({
+    required this.itemCount,
+    required this.itemKey,
+    required this.itemBuilder,
+    required this.onReorder,
+    required this.feedbackWidth,
+    this.feedbackText,
+  });
+  final int itemCount;
+  final String Function(int index) itemKey;
+  final Widget Function(int index) itemBuilder;
+  final void Function(int oldIndex, int newIndex) onReorder;
+  final double feedbackWidth;
+  final String Function(int index)? feedbackText;
+
+  @override
+  State<_ReorderColumn> createState() => _ReorderColumnState();
+}
+
+class _ReorderColumnState extends State<_ReorderColumn> {
+  int? _hover;
+
+  Widget _target(int index, Widget child) {
+    final c = context.colors;
+    return DragTarget<int>(
+      onWillAcceptWithDetails: (d) {
+        setState(() => _hover = index);
+        return true;
+      },
+      onLeave: (_) => setState(() => _hover = null),
+      onAcceptWithDetails: (d) {
+        setState(() => _hover = null);
+        widget.onReorder(d.data, index);
+      },
+      builder: (ctx, _, __) => Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_hover == index)
+            Container(height: 2, color: c.primary),
+          LongPressDraggable<int>(
+            data: index,
+            feedback: Material(
+              color: c.card,
+              borderRadius: BorderRadius.circular(8),
+              child: SizedBox(
+                width: widget.feedbackWidth,
+                child: Padding(
+                  padding: const EdgeInsets.all(8),
+                  child: Text(
+                    widget.feedbackText?.call(index) ??
+                        widget.itemKey(index),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: context.typography.base.copyWith(
+                      color: c.foreground,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            childWhenDragging: Opacity(opacity: 0.4, child: child),
+            child: child,
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < widget.itemCount; i++)
+          _target(i, KeyedSubtree(
+            key: ValueKey(widget.itemKey(i)),
+            child: widget.itemBuilder(i),
+          )),
+        DragTarget<int>(
+          onWillAcceptWithDetails: (d) {
+            setState(() => _hover = widget.itemCount);
+            return true;
+          },
+          onLeave: (_) => setState(() => _hover = null),
+          onAcceptWithDetails: (d) {
+            setState(() => _hover = null);
+            widget.onReorder(d.data, widget.itemCount);
+          },
+          builder: (ctx, _, __) => SizedBox(
+            height: 8,
+            child: _hover == widget.itemCount
+                ? Container(height: 2, color: c.primary)
+                : null,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _FormatPicker extends StatelessWidget {
+  const _FormatPicker({required this.l, required this.value, this.onChanged});
+  final ReevL10n l;
+  final String value;
+  final ValueChanged<String>? onChanged;
+
+  @override
+  Widget build(BuildContext context) => Wrap(
+    spacing: 8,
+    runSpacing: 8,
+    children: [
+      if (!_formats.containsKey(value))
+        _FormatChip(label: value, selected: true, onTap: null),
+      for (final e in _formats.entries)
+        _FormatChip(
+          label: e.value,
+          selected: e.key == value,
+          onTap: onChanged == null ? null : () => onChanged!(e.key),
+        ),
+    ],
+  );
+}
+
+class _FormatChip extends StatelessWidget {
+  const _FormatChip({required this.label, required this.selected, this.onTap});
+  final String label;
+  final bool selected;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    final t = context.typography;
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 32),
+        padding: const EdgeInsetsDirectional.symmetric(
+          horizontal: 12,
+          vertical: 6,
+        ),
+        decoration: BoxDecoration(
+          color: selected ? c.selected : c.surface,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: selected
+                ? c.foregroundSubtle.withValues(alpha: 0.5)
+                : c.border,
+          ),
+        ),
+        child: Text(
+          label,
+          style: t.sm.copyWith(
+            color: selected ? c.foreground : c.foregroundSubtle,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ModelDraft {
+  const _ModelDraft({required this.id, required this.label, required this.meta});
+  final String id;
+  final String label;
+  final ProviderModelMeta meta;
+}
+
+/// Reference: ProviderModelMetadataDialog. Model id, display name, context
+/// window, max output tokens, input modalities (text required; output is
+/// text-only per the reference help), and an advanced section with ordered
+/// reasoning levels and a reasoning parameter mapping.
+class _ModelEditorSheet extends StatefulWidget {
+  const _ModelEditorSheet({
+    required this.l,
+    required this.existing,
+    required this.initialLabel,
+    required this.initialMeta,
+  });
+  final ReevL10n l;
+  final String? existing;
+  final String initialLabel;
+  final ProviderModelMeta initialMeta;
+
+  @override
+  State<_ModelEditorSheet> createState() => _ModelEditorSheetState();
+}
+
+class _ModelEditorSheetState extends State<_ModelEditorSheet> {
+  late final _id = TextEditingController(text: widget.existing ?? '');
+  late final _label = TextEditingController(text: widget.initialLabel);
+  late final _context = TextEditingController(
+    text: widget.initialMeta.contextWindow?.toString() ?? '',
+  );
+  late final _maxOutput = TextEditingController(
+    text: widget.initialMeta.maxOutputTokens?.toString() ?? '',
+  );
+  late final _mapping = TextEditingController(
+    text: widget.initialMeta.reasoningMapping,
+  );
+  late final Set<String> _inputs = {...widget.initialMeta.inputModalities};
+  late final List<String> _levels = [...widget.initialMeta.reasoningLevels];
+  final _newLevel = TextEditingController();
+  bool _addingLevel = false;
+
+  /// Reference (ProviderModelReasoningLevelEditor): one add control that turns
+  /// into an inline field; Enter or blur commits, empty or duplicate does
+  /// nothing.
+  void _commitLevel() {
+    final v = _newLevel.text.trim();
+    setState(() {
+      if (v.isNotEmpty && !_levels.contains(v)) _levels.add(v);
+      _newLevel.clear();
+      _addingLevel = false;
+    });
+  }
+  bool _advanced = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _id.dispose();
+    _label.dispose();
+    _context.dispose();
+    _maxOutput.dispose();
+    _mapping.dispose();
+    _newLevel.dispose();
+    super.dispose();
+  }
+
+  int? _parsePositive(String text) {
+    if (text.trim().isEmpty) return null;
+    final v = int.tryParse(text.trim());
+    if (v == null || v <= 0) return -1;
+    return v;
+  }
+
+  void _save() {
+    final l = widget.l;
+    final id = _id.text.trim();
+    if (id.isEmpty) {
+      setState(() => _error = l.settingsModelProviderModelMetadataInvalidId);
+      return;
+    }
+    final cw = _parsePositive(_context.text);
+    if (cw == -1) {
+      setState(
+        () => _error = l.settingsModelProviderModelMetadataInvalidContextWindow,
+      );
+      return;
+    }
+    final mo = _parsePositive(_maxOutput.text);
+    if (mo == -1) {
+      setState(
+        () =>
+            _error = l.settingsModelProviderModelMetadataInvalidMaxOutputTokens,
+      );
+      return;
+    }
+    if (!_inputs.contains('text')) {
+      setState(
+        () =>
+            _error = l.settingsModelProviderModelMetadataInvalidInputModalities,
+      );
+      return;
+    }
+    final seen = <String>{};
+    if (_levels.any((x) => x.trim().isEmpty || !seen.add(x))) {
+      setState(
+        () => _error =
+            l.settingsModelProviderModelMetadataInvalidReasoningLevelValues,
+      );
+      return;
+    }
+    // Reference (ProviderModelMetadata.resolveProviderModelDraftCommit): a
+    // level list may not be saved unless its map covers it, so an empty map is
+    // refused here instead of persisting levels that can never reach a request.
+    if (_levels.isNotEmpty && _mapping.text.trim().isEmpty) {
+      setState(
+        () => _error =
+            l.settingsModelProviderModelMetadataInvalidReasoningLevelMap,
+      );
+      return;
+    }
+    Navigator.of(context).pop(
+      _ModelDraft(
+        id: id,
+        label: _label.text.trim(),
+        meta: ProviderModelMeta(
+          contextWindow: cw,
+          maxOutputTokens: mo,
+          enabled: widget.initialMeta.enabled,
+          inputModalities: _inputs,
+          reasoningLevels: _levels,
+          reasoningMapping: _mapping.text.trim(),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l = widget.l;
+    final c = context.colors;
+    final t = context.typography;
+    final bottom = MediaQuery.of(context).viewInsets.bottom;
+
+    Widget field(
+      String label,
+      TextEditingController controller, {
+      String? hint,
+      bool readOnly = false,
+    }) {
+      final input = ReevTextField(
+        controller: controller,
+        hint: hint,
+        mobileInputSafe: false,
+      );
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(label, style: t.base.copyWith(color: c.foregroundSubtle)),
+          const SizedBox(height: 4),
+          if (readOnly)
+            Opacity(opacity: 0.6, child: IgnorePointer(child: input))
+          else
+            input,
+        ],
+      );
+    }
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottom),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              l.settingsModelProviderEditModel,
+              style: t.lg.copyWith(
+                color: c.foreground,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              l.settingsModelProviderEditModelDescription,
+              style: t.sm.copyWith(color: c.foregroundSubtle),
+            ),
+            const SizedBox(height: 16),
+            field(
+              l.settingsModelProviderModelId,
+              _id,
+              readOnly: widget.existing != null,
+            ),
+            const SizedBox(height: 12),
+            field(l.settingsModelProviderModelDisplayName, _label),
+            const SizedBox(height: 12),
+            field(l.settingsModelProviderContextWindow, _context),
+            const SizedBox(height: 12),
+            field(l.settingsModelProviderMaxOutputTokens, _maxOutput),
+            const SizedBox(height: 16),
+            Text(
+              l.settingsModelProviderInputModalities,
+              style: t.base.copyWith(color: c.foregroundSubtle),
+            ),
+            const SizedBox(height: 4),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final m in _modalities)
+                  _FormatChip(
+                    label: switch (m) {
+                      'text' => l.settingsModelProviderModalityText,
+                      'image' => l.settingsModelProviderModalityImage,
+                      'video' => l.settingsModelProviderModalityVideo,
+                      'audio' => l.settingsModelProviderModalityAudio,
+                      _ => l.settingsModelProviderModalityPdf,
+                    },
+                    selected: _inputs.contains(m),
+                    onTap: () => setState(() {
+                      if (_inputs.contains(m)) {
+                        _inputs.remove(m);
+                      } else {
+                        _inputs.add(m);
+                      }
+                    }),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Text(
+              l.settingsModelProviderOutputModalities,
+              style: t.base.copyWith(color: c.foregroundSubtle),
+            ),
+            const SizedBox(height: 4),
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: _FormatChip(
+                label: l.settingsModelProviderModalityText,
+                selected: true,
+              ),
+            ),
+            const SizedBox(height: 16),
+            InkWell(
+              borderRadius: BorderRadius.circular(8),
+              onTap: () => setState(() => _advanced = !_advanced),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Row(
+                  children: [
+                    Icon(
+                      _advanced
+                          ? Icons.keyboard_arrow_down
+                          : Icons.keyboard_arrow_right,
+                      size: 18,
+                      color: c.foregroundSubtle,
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      l.settingsModelProviderReasoningLevelsOrdered,
+                      style: t.base.copyWith(color: c.foreground),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (_advanced) ...[
+              for (var i = 0; i < _levels.length; i++)
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _levels[i],
+                        style: t.base.copyWith(
+                          color: c.foreground,
+                          fontFamily: 'monospace',
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      tooltip: l.settingsModelProviderReasoningLevelDelete,
+                      icon: Icon(
+                        Icons.close,
+                        size: 16,
+                        color: c.foregroundSubtle,
+                      ),
+                      onPressed: () => setState(() => _levels.removeAt(i)),
+                    ),
+                  ],
+                ),
+              if (_addingLevel)
+                Focus(
+                  onFocusChange: (has) {
+                    if (!has && _addingLevel) _commitLevel();
+                  },
+                  child: ReevTextField(
+                    key: const ValueKey('reasoning-level-input'),
+                    controller: _newLevel,
+                    autofocus: true,
+                    mobileInputSafe: false,
+                    onSubmitted: (_) => _commitLevel(),
+                  ),
+                )
+              else
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: SettingsPillButton(
+                    label: l.settingsModelProviderReasoningLevelAdd,
+                    icon: Icons.add,
+                    onPressed: () => setState(() => _addingLevel = true),
+                  ),
+                ),
+              const SizedBox(height: 12),
+              field(
+                l.settingsModelProviderReasoningLevelMapping,
+                _mapping,
+                hint: l.settingsModelProviderReasoningLevelMappingHint,
+              ),
+            ],
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              Text(_error!, style: t.sm.copyWith(color: c.destructive)),
+            ],
+            const SizedBox(height: 16),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                SettingsPillButton(
+                  label: l.settingsModelProviderCancel,
+                  onPressed: () => Navigator.of(context).pop(),
+                ),
+                const SizedBox(width: 8),
+                SettingsPillButton(
+                  label: l.settingsModelProviderSave,
+                  primary: true,
+                  onPressed: _save,
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Reference: model-list fetch after the API key is saved (the "discover
+/// models" flow). Searches the fetched list, shows each row with its input /
+/// output / context labels, and returns the selected entries.
+class _DiscoverSheet extends StatefulWidget {
+  const _DiscoverSheet({required this.l, required this.fetch});
+  final ReevL10n l;
+  final Future<List<DiscoveredModelItem>?> Function()? fetch;
+
+  @override
+  State<_DiscoverSheet> createState() => _DiscoverSheetState();
+}
+
+class _DiscoverSheetState extends State<_DiscoverSheet> {
+  final _search = TextEditingController();
+  List<DiscoveredModelItem>? _models;
+  final Set<String> _selected = {};
+  bool _loading = true;
+  String? _failure;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    final fetch = widget.fetch;
+    if (fetch == null) {
+      setState(() {
+        _models = null;
+        _failure = widget.l.settingsModelProviderTestModelProviderUnavailable;
+        _loading = false;
+      });
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _failure = null;
+    });
+    List<DiscoveredModelItem>? result;
+    String? failure;
+    try {
+      result = await fetch();
+      if (result == null) failure = widget.l.settingsModelProviderTestModelFailed;
+    } catch (e) {
+      failure = '$e'.replaceFirst('Exception: ', '');
+    }
+    if (!mounted) return;
+    setState(() {
+      _models = result;
+      _failure = failure;
+      _loading = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l = widget.l;
+    final c = context.colors;
+    final t = context.typography;
+    final bottom = MediaQuery.of(context).viewInsets.bottom;
+    final query = _search.text.trim().toLowerCase();
+    final visible = [
+      for (final m in _models ?? const <DiscoveredModelItem>[])
+        if (query.isEmpty || m.id.toLowerCase().contains(query)) m,
+    ];
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottom),
+      child: SizedBox(
+        height: MediaQuery.of(context).size.height * 0.7,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    l.settingsModelProviderDiscoveryTitle,
+                    style: t.lg.copyWith(
+                      color: c.foreground,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    l.settingsModelProviderDiscoveryDescription,
+                    style: t.sm.copyWith(color: c.foregroundSubtle),
+                  ),
+                  const SizedBox(height: 12),
+                  ReevTextField(
+                    controller: _search,
+                    hint: l.settingsModelProviderDiscoverySearch,
+                    mobileInputSafe: false,
+                    onChanged: (_) => setState(() {}),
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: _loading
+                  ? const Center(child: CircularProgressIndicator())
+                  : visible.isEmpty
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              _failure ??
+                                  (_models == null
+                                      ? l.settingsModelProviderDiscoveryEmpty
+                                      : l.settingsModelProviderModelsEmpty),
+                              textAlign: TextAlign.center,
+                              style: t.base.copyWith(
+                                color: _failure != null
+                                    ? c.destructive
+                                    : c.foregroundSubtle,
+                              ),
+                            ),
+                            if (widget.fetch != null) ...[
+                              const SizedBox(height: 12),
+                              SettingsPillButton(
+                                label: l.settingsModelProviderRefresh,
+                                icon: Icons.refresh,
+                                onPressed: _load,
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    )
+                  : ListView.builder(
+                      itemCount: visible.length,
+                      itemBuilder: (ctx, i) {
+                        final m = visible[i];
+                        final on = _selected.contains(m.id);
+                        return CheckboxListTile(
+                          value: on,
+                          onChanged: (_) => setState(() {
+                            if (on) {
+                              _selected.remove(m.id);
+                            } else {
+                              _selected.add(m.id);
+                            }
+                          }),
+                          title: Text(
+                            m.id,
+                            style: t.base.copyWith(
+                              color: c.foreground,
+                              fontFamily: 'monospace',
+                            ),
+                          ),
+                          subtitle: Text(
+                            [
+                              if (m.inputLabel.isNotEmpty)
+                                '${l.settingsModelProviderDiscoveryInputLabel}: ${m.inputLabel}',
+                              if (m.outputLabel.isNotEmpty)
+                                '${l.settingsModelProviderDiscoveryOutputLabel}: ${m.outputLabel}',
+                              '${l.settingsModelProviderDiscoveryContextLabel}: ${m.contextWindow ?? l.settingsModelProviderDiscoveryUnknown}',
+                            ].join('  ·  '),
+                            style: t.sm.copyWith(color: c.foregroundSubtle),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  SettingsPillButton(
+                    label: l.settingsModelProviderCancel,
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                  const SizedBox(width: 8),
+                  SettingsPillButton(
+                    label: l.settingsModelProviderDiscoveryAdd,
+                    primary: true,
+                    onPressed: _selected.isEmpty
+                        ? null
+                        : () => Navigator.of(context).pop([
+                            for (final m in _models ?? const <DiscoveredModelItem>[])
+                              if (_selected.contains(m.id)) m,
+                          ]),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

@@ -1,0 +1,289 @@
+# Codemagic: Linux-only lane for wip-stack (GitHub Actions is out of minutes).
+# One workflow: Dart/Flutter test suites (the gap that hurts) + universal APK
+# with the ABI fixes (bba2531 glob, c7481c6 gradle target-platform).
+workflows:
+  wip-stack:
+    name: wip-stack tests + universal APK
+    instance_type: linux_x2
+    max_build_duration: 60
+    # Manual trigger only (Codemagic free tier is 500 min/month; a push trigger
+    # on wip-stack would burn the month in a day - main's call, 2026-12-03).
+    # Start builds from the Codemagic UI/API when one is wanted.
+    environment:
+      flutter: stable
+      vars:
+        CARGO_INCREMENTAL: "0"
+        CARGO_PROFILE_RELEASE_LTO: "off"
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        NDK_PACKAGE: "ndk;28.2.13676358"   # r28c, matches emu.yml
+    cache:
+      cache_paths:
+        - $FLUTTER_ROOT/.pub-cache
+        - $HOME/.gradle
+        - $HOME/.cargo/registry
+        - backend/target
+    scripts:
+      - name: Rust toolchain (1.90.0 + android targets)
+        script: |
+          set -e
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.90.0
+          fi
+          . "$HOME/.cargo/env"
+          rustup default 1.90.0
+          rustup target add aarch64-linux-android x86_64-linux-android
+      - name: Android NDK r28c
+        script: |
+          set -e
+          SDK="${ANDROID_SDK_ROOT:-$HOME/Android/sdk}"
+          if [ ! -d "$SDK/ndk/28.2.13676358" ]; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "$NDK_PACKAGE" || \
+              yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "$("$SDK/cmdline-tools/latest/bin/sdkmanager" --list | grep -o 'ndk;28\.[0-9.]*' | sort -V | tail -1)"
+          fi
+          ls "$SDK/ndk"
+      - name: cargo-ndk
+        script: |
+          set -e
+          . "$HOME/.cargo/env"
+          command -v cargo-ndk >/dev/null 2>&1 || cargo install cargo-ndk --locked
+      - name: cargo ndk reev-android (arm64-v8a + x86_64)
+        script: |
+          set -e
+          . "$HOME/.cargo/env"
+          SDK="${ANDROID_SDK_ROOT:-$HOME/Android/sdk}"
+          export ANDROID_NDK_HOME="$SDK/ndk/28.2.13676358"
+          [ -d "$ANDROID_NDK_HOME" ] || export ANDROID_NDK_HOME="$SDK/ndk/$(ls "$SDK/ndk" | grep '^28\.' | sort -V | tail -1)"
+          echo "using ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          cd backend
+          cargo ndk -t arm64-v8a -o ../jniLibs build --release -p reev-android --no-default-features
+          cargo ndk -t x86_64 -o ../jniLibs build --release -p reev-android --no-default-features
+          ls -laR ../jniLibs
+          mkdir -p ../app/android/app/src/main/jniLibs
+          cp -r ../jniLibs/* ../app/android/app/src/main/jniLibs/
+      - name: Dart pub get
+        script: |
+          set -e
+          for d in packages/* app; do (cd "$d" && flutter pub get); done
+      - name: Dart analyze
+        script: |
+          rc=0
+          for d in packages/reev_l10n packages/reev_session_pane packages/reev_design packages/reev_composer app; do
+            echo "=== analyze $d"
+            (cd "$d" && flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings) || rc=1
+          done
+          exit $rc
+      - name: Dart test (font-bound files excluded on macOS)
+        script: |
+          # Same reason as the gate lane: goldens and no-overflow assertions are
+          # Linux-bound; the Linux runner stays authoritative for those.
+          rc=0
+          for d in packages/reev_l10n packages/reev_session_pane packages/reev_design packages/reev_composer app; do
+            echo "=== test $d"
+            files=$(cd "$d" && find test -name '*_test.dart' | sort | xargs grep -L 'matchesGoldenFile' || true)
+            if [ "$d" = "app" ]; then
+              files=$(printf '%s\n' $files | grep -v -e 'test/connect_screen_test.dart' -e 'test/home_layout_test.dart' || true)
+            fi
+            (cd "$d" && flutter test --no-pub $files) || rc=1
+          done
+          exit $rc
+      # No --target-platform: gradle pins the APK to exactly the supported ABIs
+      # (arm64-v8a + x86_64); foreign dartjni ABIs are packaging-excluded.
+      - name: universal debug APK
+        script: |
+          set -e
+          cd app && flutter build apk --debug
+          cd .. && cp app/build/app/outputs/flutter-apk/app-debug.apk reev-universal-debug.apk
+      - name: universal release APK
+        script: |
+          set -e
+          cd app && flutter build apk --release
+          cd .. && cp app/build/app/outputs/flutter-apk/app-release.apk reev-universal-release.apk
+      - name: ABI guard
+        script: |
+          set -e
+          app/android/scripts/check_apk_abis.sh reev-universal-debug.apk "arm64-v8a x86_64"
+          app/android/scripts/check_apk_abis.sh reev-universal-release.apk "arm64-v8a x86_64"
+    artifacts:
+      - reev-universal-debug.apk
+      - reev-universal-release.apk
+
+  # macOS port: this is the workflow that can run TODAY, because the free plan
+  # only allows mac_mini_m1. Same shape as the linux lane. macOS images ship
+  # Flutter + Android SDK + Java, so installs collapse to version checks.
+  # jnilibs are built in-workflow (no GitHub token in a third-party CI).
+  wip-stack-mac:
+    name: wip-stack tests + universal APK (macOS)
+    instance_type: mac_mini_m1
+    max_build_duration: 60
+    # Manual trigger only, same reason as the linux lane (500 free min/month).
+    environment:
+      flutter: stable
+      vars:
+        CARGO_INCREMENTAL: "0"
+        CARGO_PROFILE_RELEASE_LTO: "off"
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        NDK_PACKAGE: "ndk;28.2.13676358"   # r28c, matches emu.yml
+    cache:
+      cache_paths:
+        - $FLUTTER_ROOT/.pub-cache
+        - $HOME/.gradle
+        - $HOME/.cargo/registry
+        - backend/target
+    scripts:
+      - name: Rust toolchain (1.90.0 + android targets)
+        script: |
+          set -e
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.90.0
+          fi
+          . "$HOME/.cargo/env"
+          rustup default 1.90.0
+          rustup target add aarch64-linux-android x86_64-linux-android
+      - name: Android NDK r28c (install only if missing)
+        script: |
+          set -e
+          SDK="${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -d "$SDK/ndk/28.2.13676358" ]; then
+            yes | "$SDKM" "$NDK_PACKAGE" || \
+              yes | "$SDKM" "$("$SDKM" --list | grep -o 'ndk;28\.[0-9.]*' | tail -1)"
+          fi
+          ls "$SDK/ndk"
+      - name: cargo-ndk
+        script: |
+          set -e
+          . "$HOME/.cargo/env"
+          command -v cargo-ndk >/dev/null 2>&1 || cargo install cargo-ndk --locked
+      - name: cargo ndk reev-android (arm64-v8a + x86_64)
+        script: |
+          set -e
+          . "$HOME/.cargo/env"
+          SDK="${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}"
+          export ANDROID_NDK_HOME="$SDK/ndk/28.2.13676358"
+          # BSD sort has no -V; the exact pin is primary, this is only a fallback
+          [ -d "$ANDROID_NDK_HOME" ] || export ANDROID_NDK_HOME="$SDK/ndk/$(ls "$SDK/ndk" | grep '^28\.' | sort | tail -1)"
+          echo "using ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          cd backend
+          cargo ndk -t arm64-v8a -o ../jniLibs build --release -p reev-android --no-default-features
+          cargo ndk -t x86_64 -o ../jniLibs build --release -p reev-android --no-default-features
+          ls -laR ../jniLibs
+          mkdir -p ../app/android/app/src/main/jniLibs
+          cp -r ../jniLibs/* ../app/android/app/src/main/jniLibs/
+      - name: Dart pub get
+        script: |
+          set -e
+          for d in packages/* app; do (cd "$d" && flutter pub get); done
+      - name: Dart analyze
+        script: |
+          rc=0
+          for d in packages/reev_l10n packages/reev_session_pane packages/reev_design packages/reev_composer app; do
+            echo "=== analyze $d"
+            (cd "$d" && flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings) || rc=1
+          done
+          exit $rc
+      - name: Dart test (font-bound files excluded on macOS)
+        script: |
+          # Same reason as the gate lane: goldens and no-overflow assertions are
+          # Linux-bound; the Linux runner stays authoritative for those.
+          rc=0
+          for d in packages/reev_l10n packages/reev_session_pane packages/reev_design packages/reev_composer app; do
+            echo "=== test $d"
+            files=$(cd "$d" && find test -name '*_test.dart' | sort | xargs grep -L 'matchesGoldenFile' || true)
+            if [ "$d" = "app" ]; then
+              files=$(printf '%s\n' $files | grep -v -e 'test/connect_screen_test.dart' -e 'test/home_layout_test.dart' || true)
+            fi
+            (cd "$d" && flutter test --no-pub $files) || rc=1
+          done
+          exit $rc
+      # No --target-platform: gradle pins the APK to exactly the supported ABIs
+      # (arm64-v8a + x86_64); foreign dartjni ABIs are packaging-excluded.
+      # Debug APK stays (design review). Release APK is the size-optimized one:
+      # AOT Dart (no kernel_blob), R8 off (no JNI keep rules yet), signed with the
+      # debug key by the buildType, so no keystore is needed. Costs ~8-10 min/run.
+      - name: universal debug APK
+        script: |
+          set -e
+          cd app && flutter build apk --debug
+          cd .. && cp app/build/app/outputs/flutter-apk/app-debug.apk reev-universal-debug.apk
+      - name: universal release APK
+        script: |
+          set -e
+          cd app && flutter build apk --release
+          cd .. && cp app/build/app/outputs/flutter-apk/app-release.apk reev-universal-release.apk
+      # Shipping build: release, arm64-v8a only (his call, 2026-12-04). The universal
+      # debug/release APKs stay for emulator/QA lanes that need x86_64.
+      - name: arm64 release APK
+        script: |
+          set -e
+          cd app && flutter build apk --release --target-platform android-arm64
+          cd .. && cp app/build/app/outputs/flutter-apk/app-release.apk reev-arm64-release.apk
+      - name: ABI guard
+        script: |
+          set -e
+          app/android/scripts/check_apk_abis.sh reev-universal-debug.apk "arm64-v8a x86_64"
+          app/android/scripts/check_apk_abis.sh reev-universal-release.apk "arm64-v8a x86_64"
+          app/android/scripts/check_apk_abis.sh reev-arm64-release.apk "arm64-v8a"
+    artifacts:
+      - reev-universal-debug.apk
+      - reev-universal-release.apk
+      - reev-arm64-release.apk
+
+  # Test-only gate lane: analyze + the same package test dirs dart-gates covers.
+  # No APK, no artifacts, no golden comparison (goldens are Linux-font-bound and
+  # stay on the Linux runner). Free-plan machine only.
+  gate-dart:
+    name: Dart gates (analyze + tests, no build)
+    instance_type: mac_mini_m1
+    max_build_duration: 45
+    environment:
+      flutter: stable
+      vars:
+        # ws fixture tests default to ../../reev/crates/... ; in this repo the
+        # fixtures live in the Rust crate.
+        REEV_FIXTURES: $CM_BUILD_DIR/backend/crates/reev-protocol/tests/fixtures
+    cache:
+      cache_paths:
+        - $FLUTTER_ROOT/.pub-cache
+    scripts:
+      - name: Dart pub get
+        script: |
+          set -e
+          for d in packages/* app; do (cd "$d" && flutter pub get); done
+      - name: Dart analyze
+        script: |
+          rc=0
+          for d in packages/reev_l10n packages/reev_session_pane packages/reev_design packages/reev_composer app; do
+            echo "=== analyze $d"
+            (cd "$d" && flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings) || rc=1
+          done
+          exit $rc
+      - name: Dart test (font-bound files excluded)
+        script: |
+          set -e
+          # macOS rasterizes and measures text differently from the Linux runner:
+          # golden comparisons and no-overflow assertions are Linux-bound. The
+          # Linux lane stays authoritative for those; here we run everything else.
+          exec > >(tee dart-test.log) 2>&1
+          rc=0
+          for d in packages/reev_l10n packages/reev_session_pane packages/reev_design packages/reev_composer packages/reev_state app; do
+            echo "=== test $d"
+            files=$(cd "$d" && find test -name '*_test.dart' | sort | xargs grep -L 'matchesGoldenFile' || true)
+            if [ "$d" = "app" ]; then
+              files=$(printf '%s\n' $files | grep -v -e 'test/connect_screen_test.dart' -e 'test/home_layout_test.dart' || true)
+            fi
+            echo "--- $d: $(printf '%s\n' $files | grep -c . ) files after font-bound exclusions"
+            (cd "$d" && flutter test --no-pub --reporter expanded $files) || rc=1
+          done
+          if [ $rc -ne 0 ]; then
+            echo "=== FIRST FAILURE (from dart-test.log)"
+            grep -n -m1 -B2 -A25 "Some tests failed\|\[E\]" dart-test.log || true
+          fi
+          exit $rc
+      - name: Dart analyze (reev_settings)
+        script: |
+          cd packages/reev_settings && flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings
+      - name: Dart test (reev_settings, goldens excluded)
+        script: |
+          cd packages/reev_settings
+          files=$(find test -name '*_test.dart' | sort | xargs grep -L 'matchesGoldenFile' || true)
+          flutter test --no-pub $files

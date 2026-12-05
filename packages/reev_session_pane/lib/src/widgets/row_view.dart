@@ -1,0 +1,1033 @@
+import 'dart:async';
+import 'dart:convert';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import '../interfaces/controller.dart';
+import '../l10n/strings.dart';
+import '../logic/gen_ui_contract.dart';
+import '../logic/gen_ui_references.dart';
+import '../model/rows.dart';
+import 'package:reev_design/reev_design.dart';
+import 'bidi.dart';
+import 'thought_row.dart';
+import 'cua_group.dart';
+import 'gen_ui_card.dart';
+import 'min_hit_target.dart';
+import 'pane_markdown.dart';
+import 'package:reev_tool_cards/reev_tool_cards.dart' as tc;
+
+/// Immutable context handed to every row (rowContext in the React code).
+/// Nullable callbacks drive whether buttons render.
+class RowRenderContext extends InheritedWidget {
+  const RowRenderContext({
+    super.key,
+    required super.child,
+    this.toolCardBuilder,
+    this.markdownBuilder,
+    this.host = const SessionPaneHost(),
+    this.showReasoning = true,
+    this.controller,
+    this.rowBuilder,
+    this.genUiHost,
+    this.genUiWorkspacePath,
+    this.genUiSessionId,
+  });
+  final RowBuilder? rowBuilder;
+  final SessionPaneController? controller;
+  final ToolCardBuilder? toolCardBuilder;
+  final MarkdownBuilder? markdownBuilder;
+  final SessionPaneHost host;
+  final bool showReasoning;
+
+  /// Gen-ui sandbox host. Null: ::visualize directives stay inert markdown.
+  final GenUiHost? genUiHost;
+  final String? genUiWorkspacePath;
+  final String? genUiSessionId;
+
+  static RowRenderContext of(BuildContext c) =>
+      c.dependOnInheritedWidgetOfExactType<RowRenderContext>() ??
+      const RowRenderContext(child: SizedBox.shrink());
+
+  @override
+  bool updateShouldNotify(RowRenderContext o) =>
+      toolCardBuilder != o.toolCardBuilder ||
+      markdownBuilder != o.markdownBuilder ||
+      host != o.host ||
+      showReasoning != o.showReasoning ||
+      controller != o.controller ||
+      genUiHost != o.genUiHost ||
+      genUiWorkspacePath != o.genUiWorkspacePath ||
+      genUiSessionId != o.genUiSessionId ||
+      rowBuilder != o.rowBuilder;
+}
+
+
+/// Assistant body: with a gen-ui host the markdown splits into text / ui /
+/// pending / invalid parts (references.ts projection); without one it stays
+/// a single markdown block.
+List<Widget> _assistantContent(
+    BuildContext context, AssistantTextRow r, RowRenderContext rc) {
+  final host = rc.genUiHost;
+  final workspacePath = rc.genUiWorkspacePath;
+  final sessionId = rc.genUiSessionId;
+  final s = PaneStrings.of(context);
+  if (host == null || workspacePath == null || sessionId == null) {
+    return [
+      rc.markdownBuilder?.call(context, r.markdown, r.streaming) ??
+          PaneMarkdown(r.markdown)
+    ];
+  }
+  final parts = projectGenUiReferences(
+    r.markdown,
+    !r.streaming,
+    GenUiReferenceResolutionContext(workspacePath: workspacePath),
+  );
+  final uiIndexes = [
+    for (var i = 0; i < parts.length; i++)
+      if (parts[i] is GenUiReferencePart) i
+  ];
+  final widgets = <Widget>[];
+  for (var i = 0; i < parts.length; i++) {
+    final part = parts[i];
+    switch (part) {
+      case GenUiTextPart(text: final text):
+        if (text.trim().isNotEmpty) {
+          widgets.add(
+              rc.markdownBuilder?.call(context, text, r.streaming) ??
+                  PaneMarkdown(text));
+        }
+      case GenUiReferencePart(reference: final reference):
+        widgets.add(Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: GenUiCard(
+            reference: reference,
+            target: GenUiStateTarget(
+              workspacePath: workspacePath,
+              sessionId: sessionId,
+              path: reference.path,
+            ),
+            host: host,
+            finalPreview: !r.streaming &&
+                uiIndexes.isNotEmpty &&
+                i == uiIndexes.last,
+          ),
+        ));
+      case GenUiPendingPart():
+        widgets.add(_GenUiStatusNotice(s.t('genUiWaiting'),
+            key: const Key('gen-ui-pending')));
+      case GenUiInvalidPart():
+        widgets.add(_GenUiStatusNotice(s.t('genUiInvalidDetail'),
+            key: const Key('gen-ui-invalid')));
+    }
+  }
+  if (widgets.isEmpty) {
+    widgets.add(PaneMarkdown(r.markdown));
+  }
+  return widgets;
+}
+
+class _GenUiStatusNotice extends StatelessWidget {
+  const _GenUiStatusNotice(this.label, {super.key});
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: colors.card,
+        borderRadius: BorderRadius.circular(context.shape.lg),
+        border: Border.all(color: colors.border),
+      ),
+      child: Text(label,
+          style: TextStyle(fontSize: 13, color: colors.foregroundSubtle)),
+    );
+  }
+}
+
+class RowView extends StatelessWidget {
+  const RowView(this.row, {super.key});
+  final ConversationRow row;
+
+  @override
+  Widget build(BuildContext context) {
+    final rc = RowRenderContext.of(context);
+    final def = _defaultView(context);
+    final custom = rc.rowBuilder?.call(context, row, def);
+    if (custom == null) return def;
+    final r = row;
+    if (r is AssistantTextRow && r.timeLabel != null) {
+      return Padding(
+        padding: const EdgeInsetsDirectional.fromSTEB(9, 6, 9, 6),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          custom,
+          _assistantActions(context, r, rc),
+        ]),
+      );
+    }
+    return custom;
+  }
+
+  Widget _assistantActions(BuildContext context, AssistantTextRow r, RowRenderContext rc) {
+    final s = PaneStrings.of(context);
+    final colors = context.colors;
+    return SelectionContainer.disabled(
+        child: Row(
+      children: [
+        _CopyMiniIcon(s.t('copy'), r.markdown),
+        if (rc.host.onForkMessage != null)
+          _MiniIcon(
+            Icons.call_split,
+            s.t('fork'),
+            () => rc.host.onForkMessage!(r.id),
+          ),
+        // Measured row: copy, anchor, timestamp. Anchor is always drawn (the
+        // spacing is part of the measured layout); disabled while the host
+        // exposes nothing behind it.
+        _MiniIcon(
+          Icons.anchor,
+          s.t('anchor'),
+          rc.host.onAnchorMessage == null
+              ? null
+              : () => rc.host.onAnchorMessage!(r.id),
+        ),
+        if (rc.host.onRetryStronger != null &&
+            rc.host.retryStrongerRowId == r.id)
+          _MiniIcon(
+            Icons.arrow_circle_up_outlined,
+            s.t('retryStronger'),
+            () => rc.host.onRetryStronger!(r.id),
+          ),
+        const SizedBox(width: 4),
+        SizedBox(
+          width: 64,
+          child: LtrIsland(
+            child: Text(
+              r.timeLabel!,
+              textAlign: TextAlign.start,
+              maxLines: 1,
+              style: TextStyle(fontSize: 11.5, color: colors.foregroundSubtle),
+            ),
+          ),
+        ),
+      ],
+    ));
+  }
+
+  Widget _defaultView(BuildContext context) {
+    final rc = RowRenderContext.of(context);
+    final s = PaneStrings.of(context);
+    final th = Theme.of(context);
+    final colors = context.colors;
+    return switch (row) {
+      TurnHeaderRow() => const SizedBox(height: 8),
+      UserInputRow r => Column(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            GestureDetector(
+              onLongPress: () => _showRowActions(context, [
+                _RowAction('copy', Icons.content_copy, s.t('copy'),
+                    () => Clipboard.setData(ClipboardData(text: r.text))),
+                if (rc.host.onEditUserMessage != null)
+                  _RowAction('edit', Icons.edit_outlined, s.t('edit'),
+                      () => rc.host.onEditUserMessage!(r.id)),
+              ]),
+              child: Container(
+              margin: const EdgeInsetsDirectional.fromSTEB(48, 8, 10, 0),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              decoration: BoxDecoration(
+                // Video (dark): near-black bubble (#101010) with a thin
+                // #1E1E1E border; light theme keeps the input tokens.
+                color: th.brightness == Brightness.dark
+                    ? const Color(0xFF101010)
+                    : colors.input,
+                border: Border.all(
+                    color: r.status == SendStatus.failed
+                        ? colors.destructive
+                        : (th.brightness == Brightness.dark
+                            ? const Color(0xFF1E1E1E)
+                            : colors.inputBorder)),
+                // original: flat end edge, radius on the start side only
+                borderRadius: const BorderRadiusDirectional.only(
+                  topStart: Radius.circular(12),
+                  bottomStart: Radius.circular(12),
+                  bottomEnd: Radius.circular(12),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  AutoDirText(
+                    r.text,
+                    style: TextStyle(
+                      fontSize: 13,
+                      height: 1.5,
+                      color: colors.foreground,
+                    ),
+                  ),
+                  if (r.status == SendStatus.pending)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Semantics(
+                        liveRegion: true,
+                        child: Row(mainAxisSize: MainAxisSize.min, children: [
+                          SizedBox(
+                            width: 12,
+                            height: 12,
+                            child: CircularProgressIndicator(
+                                strokeWidth: 1.5, color: colors.foregroundSubtle),
+                          ),
+                          const SizedBox(width: 6),
+                          Text(s.t('sending'),
+                              style: TextStyle(
+                                  fontSize: 12, color: colors.foregroundSubtle)),
+                        ]),
+                      ),
+                    ),
+                  if (r.status == SendStatus.failed)
+                    Row(mainAxisSize: MainAxisSize.min, children: [
+                      Icon(Icons.error_outline, size: 14, color: colors.destructive),
+                      const SizedBox(width: 4),
+                      Flexible(
+                        child: Text(
+                          s.t('failed'),
+                          style: TextStyle(fontSize: 12, color: colors.destructive),
+                        ),
+                      ),
+                      if (rc.controller != null)
+                        MinHitTarget(
+                          child: TextButton(
+                            key: Key('retry-send-${r.id}'),
+                            style: TextButton.styleFrom(
+                                minimumSize: const Size(44, 44),
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(horizontal: 8)),
+                            onPressed: () => rc.controller!.retrySend(r.id),
+                            child: Text(s.t('retry')),
+                          ),
+                        ),
+                    ]),
+                ],
+              ),
+            ),
+            ),
+            // Video: bubble bottom to icon centre 17pt, to the next row's
+            // label centre 59pt (was 24 / 74).
+            SizedBox(
+              height: 22,
+              child: OverflowBox(
+                alignment: AlignmentDirectional.topEnd,
+                maxHeight: 40,
+                child: Transform.translate(
+                  offset: Offset(
+                    Directionality.of(context) == TextDirection.rtl ? -12 : 12,
+                    -9,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _CopyMiniIcon(s.t('copy'), r.text),
+                      if (rc.host.onEditUserMessage != null)
+                        Transform.translate(
+                          offset: Offset(
+                            Directionality.of(context) == TextDirection.rtl
+                                ? 12
+                                : -12,
+                            0,
+                          ),
+                          child: _MiniIcon(
+                            Icons.edit_outlined,
+                            s.t('edit'),
+                            () => rc.host.onEditUserMessage!(r.id),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      QueuedInputRow r => _QueuedCard(r),
+      WorkedForRow r => _WorkedFor(r),
+      AssistantTextRow r => GestureDetector(
+          onLongPress: () => _showRowActions(context, [
+            _RowAction('copy', Icons.content_copy, s.t('copy'),
+                () => Clipboard.setData(ClipboardData(text: r.markdown))),
+            if (rc.host.onForkMessage != null)
+              _RowAction('fork', Icons.call_split, s.t('fork'),
+                  () => rc.host.onForkMessage!(r.id)),
+            if (rc.host.onAnchorMessage != null)
+              _RowAction('anchor', Icons.anchor, s.t('anchor'),
+                  () => rc.host.onAnchorMessage!(r.id)),
+          ]),
+          child: Padding(
+          padding: const EdgeInsetsDirectional.fromSTEB(9, 17, 9, 6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              ..._assistantContent(context, r, rc),
+              if (r.streaming) const _Caret(),
+              if (r.interrupted) _InterruptedNote(s.t('interrupted')),
+              if (r.timeLabel != null && !r.streaming)
+                _assistantActions(context, r, rc),
+            ],
+          ),
+          ),
+        ),
+      ReasoningRow r => rc.showReasoning
+          ? Padding(
+              padding: const EdgeInsetsDirectional.fromSTEB(9, 0, 9, 0),
+              child: ThoughtRow(row: r))
+          : const SizedBox.shrink(),
+      ToolCallRow r => Padding(
+          padding: const EdgeInsetsDirectional.fromSTEB(9, 0, 9, 0),
+          child: rc.toolCardBuilder?.call(context, r) ?? GenericToolCard(row: r),
+        ),
+      SubagentRow r => _tapCard(
+          r.id,
+          Icons.account_tree_outlined,
+          r.title,
+          rc.host.onOpenSubagent,
+          // A finished child is not running work: no spinner, a muted
+          // "Finished" state, and it still opens (read-only child pane).
+          trailing: r.ended
+              ? Text(PaneStrings.of(context).t('subagentFinished'),
+                  style: th.textTheme.labelSmall
+                      ?.copyWith(color: context.colors.foregroundSubtle))
+              : null),
+      ArtifactRow r => _tapCard(
+          r.id, Icons.description_outlined, r.title, rc.host.onOpenArtifact),
+      TimelineMarkerRow r => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
+          child: Row(children: [
+            const Expanded(child: Divider()),
+            Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: Text(r.label, style: th.textTheme.labelSmall)),
+            const Expanded(child: Divider()),
+          ]),
+        ),
+      UnknownRow() => const SizedBox.shrink(),
+    };
+  }
+
+  Widget _tapCard(String id, IconData icon, String title,
+          void Function(String)? cb,
+          {Widget? trailing}) =>
+      Padding(
+        padding: const EdgeInsetsDirectional.fromSTEB(12, 4, 12, 4),
+        child: Card(
+          child: ListTile(
+            leading: Icon(icon),
+            title: Text(title),
+            trailing: trailing,
+            onTap: cb == null ? null : () => cb(id),
+          ),
+        ),
+      );
+}
+
+/// Fallback tool row until the tool-renderer track mounts real ones: plain
+/// inline row (icon + tool name), no container, border or background.
+class GenericToolCard extends StatelessWidget {
+  const GenericToolCard({super.key, required this.row});
+  final ToolCallRow row;
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    final s = PaneStrings.of(context);
+    // One focus stop per tool call: "name, running|done".
+    return Semantics(
+      container: true,
+      label: '${row.toolName}, ${row.running ? s.t('toolRunning') : s.t('toolDone')}',
+      child: ExcludeSemantics(child: ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 28),
+      child: Row(children: [
+        SizedBox(
+          width: 16,
+          height: 16,
+          child: row.running
+              ? CircularProgressIndicator(strokeWidth: 1.5, color: c.foregroundSubtle)
+              : Icon(Icons.build_outlined, size: 14, color: c.foregroundSubtle),
+        ),
+        const SizedBox(width: 8),
+        Flexible(
+          child: LtrIsland(
+            child: Text(row.toolName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 13, color: c.foregroundSubtle)),
+          ),
+        ),
+      ]),
+    )));
+  }
+}
+
+/// Finished/live turn group (user ruling: ONE group per reply holding all
+/// tool rows; collapsed once the response ends, no hairline divider). Renders
+/// through the integrated reev_tool_cards ToolRowList with the
+/// "Worked for N s / Working for N s" header; non-tool items (rare) render
+/// below via RowView.
+class _WorkedFor extends StatefulWidget {
+  const _WorkedFor(this.row);
+  final WorkedForRow row;
+  @override
+  State<_WorkedFor> createState() => _WorkedForState();
+}
+
+class _WorkedForState extends State<_WorkedFor> {
+  Timer? _tick;
+
+  /// Group open state, owned here (not by the header's initState) so a
+  /// rebuild can never discard it. Starts open while the turn runs.
+  bool _open = false;
+
+  /// The user opened or closed the group themselves. Their choice wins over
+  /// the automatic collapse at the end of the turn (reference
+  /// components/ai-elements/reasoning.tsx: `userInteracted` guard).
+  bool _userTouched = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _open = widget.row.running;
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(_WorkedFor old) {
+    super.didUpdateWidget(old);
+    _sync();
+    // Exactly one transition: the turn finished. Nothing re-opens the group
+    // on its own, so a stray running flip can never fold and re-expand it.
+    if (old.row.running && !widget.row.running && !_userTouched) {
+      _open = false;
+    }
+  }
+
+  void _sync() {
+    final want = widget.row.running && widget.row.startedAt != null;
+    if (want && _tick == null) {
+      _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() {});
+      });
+    } else if (!want) {
+      _tick?.cancel();
+      _tick = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    super.dispose();
+  }
+
+  int get _seconds {
+    final r = widget.row;
+    if (r.running && r.startedAt != null) {
+      final s = DateTime.now().difference(r.startedAt!).inSeconds;
+      return s < 0 ? 0 : s;
+    }
+    return r.seconds;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final row = widget.row;
+    final allTools = row.items.whereType<ToolCallRow>().toList();
+    // Rows the user must act on never hide behind the collapse: a failed call
+    // or a waiting approval has to be visible while the group is closed.
+    final attentionTools = allTools.where((r) => r.needsAction).toList();
+    final toolItems = allTools.where((r) => !r.needsAction).toList();
+    final thoughts = row.items.whereType<ReasoningRow>().toList();
+    final other = row.items
+        .where((r) => r is! ToolCallRow && r is! ReasoningRow)
+        .toList();
+    final rc = RowRenderContext.of(context);
+    final s = PaneStrings.of(context);
+    final showThoughts = thoughts.isNotEmpty && rc.showReasoning;
+    // Chronological body: a reasoning block that ran between two tool calls
+    // belongs between them, not hoisted above the whole turn. The reference
+    // renders `segment.flowItems` in array order (ConversationTurnGroup.tsx:788)
+    // and keeps each work row in its place (ConversationRowView). Consecutive
+    // tool rows stay one run so grouping still sees them together.
+    final body = <Widget>[];
+    var run = <ToolCallRow>[];
+    void flush() {
+      if (run.isEmpty) return;
+      body.add(_toolItems(context, rc, run, row.running));
+      run = <ToolCallRow>[];
+    }
+
+    for (final item in row.items) {
+      if (item is ToolCallRow && !item.needsAction) {
+        run.add(item);
+      } else if (item is ReasoningRow && showThoughts) {
+        flush();
+        body.add(ThoughtRow(row: item));
+      }
+    }
+    flush();
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      if (toolItems.isNotEmpty || showThoughts)
+        Padding(
+          padding: const EdgeInsetsDirectional.fromSTEB(9, 0, 9, 0),
+          // The group is NOT keyed on `running`: that flag flips between two
+          // tool rounds, and keying on it rebuilt the header and every tool
+          // card in the group, throwing away their open state. The turn
+          // finishing collapses the group once, in didUpdateWidget.
+          // Key('worked-for'): a11y tests target the group toggle by key.
+          child: tc.TurnGroupHeader(
+            state: row.running ? tc.TurnState.working : tc.TurnState.worked,
+            duration: _seconds > 0 ? Duration(seconds: _seconds) : null,
+            defaultOpen: row.running,
+            open: _open,
+            onOpenChanged: (open) => setState(() {
+              _open = open;
+              _userTouched = true;
+            }),
+            showToolCount: false,
+            l10n: tc.ToolStrings(Localizations.localeOf(context).languageCode),
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch, children: body),
+          ),
+        ),
+      // Always visible, collapsed or not.
+      if (attentionTools.isNotEmpty)
+        Padding(
+          padding: const EdgeInsetsDirectional.fromSTEB(9, 0, 9, 0),
+          child: _toolItems(context, rc, attentionTools, row.running),
+        ),
+      for (final r in other) RowView(r),
+      // Reference ChatLoading (§41.23): the live work indicator sits at the
+      // tail of the running turn - breathing dot grid, shimmering label and
+      // the duration in tenths - not only in the collapsible header.
+      if (row.running)
+        Padding(
+          padding: const EdgeInsetsDirectional.fromSTEB(9, 6, 9, 2),
+          child: ReevWorkingIndicator(
+            label: s.t('working'),
+            since: row.startedAt,
+            durationMs: row.startedAt == null && row.seconds > 0
+                ? row.seconds * 1000
+                : null,
+          ),
+        ),
+    ]);
+  }
+}
+
+/// Tool rows through the host's own card builder when one is supplied (the
+/// app's real cards: readOnly gate, child-session opener, family renderers),
+/// falling back to the pane's generic name-only list (headless/tests).
+Widget _toolItems(BuildContext context, RowRenderContext rc,
+    List<ToolCallRow> items, bool running) {
+  if (rc.rowBuilder == null) {
+    return toolRowsFor(context, items, segmentRunning: running);
+  }
+  return Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      // Keyed by row id: a card's state (its expanded body) belongs to that
+      // call, not to a position. Without this, a call moving out of this list
+      // (a failure or an approval moves to the always-visible block) shifts
+      // every card below it by one and each one inherits its neighbour's
+      // open state.
+      for (final r in items)
+        KeyedSubtree(
+          key: ValueKey('toolitem-${r.id}'),
+          child: Builder(
+            builder: (c) =>
+                rc.rowBuilder!(c, r, const SizedBox.shrink()) ??
+                toolRowsFor(c, [r], segmentRunning: running),
+          ),
+        ),
+    ],
+  );
+}
+
+/// Adapts pane timeline rows to reev_tool_cards and renders them through
+/// ToolRowList (integrated tool-rows package; user ruling: plain name-only
+/// rows, tight spacing, collapsed once the response ends). Consecutive
+/// official computer-use rows fold into one nested CUA group
+/// (ToolCallBlocks/renderers/cua-group.tsx) inside the turn wrapper.
+Widget toolRowsFor(BuildContext context, List<ToolCallRow> rows,
+    {bool segmentRunning = false, tc.TurnInfo? turn}) {
+  final locale = Localizations.localeOf(context).languageCode;
+  final registry = tc.ToolRendererRegistry();
+  final ctx = tc.ToolContext(l10n: tc.ToolStrings(locale));
+  if (!rows.any(isCuaToolRow)) {
+    return tc.ToolRowList(
+      rows: [for (final r in rows) adaptToolRow(r)],
+      registry: registry,
+      ctx: ctx,
+      segmentRunning: segmentRunning,
+      nameOnly: false,
+      showToolCount: false,
+      turn: turn,
+    );
+  }
+  final segments = <Widget>[];
+  var buf = <ToolCallRow>[];
+  void flush() {
+    if (buf.isEmpty) return;
+    segments.add(tc.ToolRowList(
+      rows: [for (final r in buf) adaptToolRow(r)],
+      registry: registry,
+      ctx: ctx,
+      segmentRunning: segmentRunning,
+      nameOnly: true,
+    ));
+    buf = [];
+  }
+
+  for (var i = 0; i < rows.length; i++) {
+    final r = rows[i];
+    if (!isCuaToolRow(r)) {
+      buf.add(r);
+      continue;
+    }
+    final start = i;
+    while (i < rows.length && isCuaToolRow(rows[i])) {
+      i++;
+    }
+    final cua = rows.sublist(start, i);
+    i--;
+    flush();
+    segments.add(CuaGroupView(
+      rows: cua,
+      running: segmentRunning && i == rows.length - 1,
+      childBuilder: (c, kids) => tc.ToolRowList(
+        rows: [for (final k in kids) adaptToolRow(k)],
+        registry: registry,
+        ctx: ctx,
+        segmentRunning: segmentRunning,
+        nameOnly: false,
+      ),
+    ));
+  }
+  flush();
+  final list = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch, children: segments);
+  final t = turn;
+  if (t == null) return list;
+  return tc.TurnGroupHeader(
+      state: t.state,
+      duration: t.duration,
+      defaultOpen: t.defaultOpen,
+      toolCount: rows.length,
+      showToolCount: false,
+      l10n: ctx.l10n,
+      child: list);
+}
+
+/// Last running card's title (or the last card's), matching tool-cards'
+
+Object? _decodeInput(Object? raw) {
+  if (raw is! String || raw.isEmpty) return raw;
+  try {
+    return jsonDecode(raw);
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Pane ToolCallRow -> tool-cards ToolCallRow. The pane payload is sparse;
+/// read fields defensively and fall back to a plain running/success row.
+tc.ToolCallRow adaptToolRow(ToolCallRow r) => tc.ToolCallRow(
+      toolCallId: r.id,
+      toolName: r.toolName,
+      status: r.running
+          ? tc.ToolRowStatus.running
+          : r.payload['error'] != null
+              ? tc.ToolRowStatus.error
+              : tc.ToolRowStatus.success,
+      inputText: r.payload['input'] as String?,
+      // The row builders read the decoded map; without it the command /
+      // path sub-label never shows (inputText alone leaves inputMap empty).
+      input: _decodeInput(r.payload['input']),
+      subLabel: r.payload['subLabel'] as String?,
+      startedAt: (r.payload['startedAt'] as num?)?.toInt(),
+      endedAt: (r.payload['endedAt'] as num?)?.toInt(),
+      outputText: r.payload['output'] as String?,
+      errorMessage: r.payload['error'] as String?,
+      outputPreview: r.payload['preview'] as String?,
+    );
+
+/// 16px glyph with a 44px hit area (original: copy / pencil / fork / anchor).
+class _MiniIcon extends StatelessWidget {
+  const _MiniIcon(this.icon, this.tooltip, this.onTap);
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback? onTap;
+  @override
+  Widget build(BuildContext context) => SizedBox(
+        width: 44,
+        height: 44,
+        child: IconButton(
+          tooltip: tooltip,
+          padding: EdgeInsets.zero,
+          onPressed: onTap,
+          icon: Icon(icon, size: 16, color: context.colors.foregroundSubtle),
+        ),
+      );
+}
+
+/// Copy variant of [_MiniIcon]: on tap it copies [text], then shows a
+/// success-colored check for 1200ms before reverting (original:
+/// CopyRowAction in ConversationRowView.tsx). Disabled when [text] is empty.
+class _CopyMiniIcon extends StatefulWidget {
+  const _CopyMiniIcon(this.tooltip, this.text);
+  final String tooltip;
+  final String text;
+
+  @override
+  State<_CopyMiniIcon> createState() => _CopyMiniIconState();
+}
+
+class _CopyMiniIconState extends State<_CopyMiniIcon> {
+  bool _copied = false;
+  Timer? _timer;
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  void _copy() {
+    Clipboard.setData(ClipboardData(text: widget.text));
+    _timer?.cancel();
+    setState(() => _copied = true);
+    _timer = Timer(const Duration(milliseconds: 1200), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return MinHitTarget(
+      child: SizedBox(
+        width: 40,
+        height: 40,
+        child: IconButton(
+          tooltip: widget.tooltip,
+          padding: EdgeInsets.zero,
+          onPressed: widget.text.isEmpty ? null : _copy,
+          icon: Icon(
+            _copied ? Icons.check : Icons.content_copy,
+            size: 16,
+            color: _copied ? colors.success : colors.foregroundSubtle,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Queue-panel inline edit (original ConversationQueuePanel): dialog with the
+/// current text; saving an unchanged or empty value is a no-op.
+Future<void> _editQueued(BuildContext context, SessionPaneController? pane,
+    QueuedInputRow row) async {
+  final s = PaneStrings.of(context);
+  final c = context.colors;
+  final ctrl = TextEditingController(text: row.text);
+  final saved = await showDialog<String>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      backgroundColor: c.card,
+      title: Text(s.t('edit'), style: TextStyle(color: c.foreground)),
+      content: Semantics(
+        textField: true,
+        label: s.t('edit'),
+        child: TextField(
+          key: const Key('queueEditField'),
+          controller: ctrl,
+          autofocus: true,
+          maxLines: null,
+          style: TextStyle(color: c.foreground),
+          decoration: const InputDecoration(border: OutlineInputBorder()),
+        ),
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: Text(s.t('cancel'))),
+        FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text),
+            child: Text(s.t('save'))),
+      ],
+    ),
+  );
+  ctrl.dispose();
+  final text = saved?.trim();
+  if (text == null || text.isEmpty || text == row.text.trim()) return;
+  await pane?.editQueued(row.id, text);
+}
+
+/// Queued user message: editable-looking card (text, then + / cancel / send).
+class _QueuedCard extends StatelessWidget {
+  const _QueuedCard(this.row);
+  final QueuedInputRow row;
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    final s = PaneStrings.of(context);
+    final pane = RowRenderContext.of(context).controller;
+    return Semantics(
+      container: true,
+      label: row.text,
+      child: Padding(
+      padding: const EdgeInsets.fromLTRB(9, 8, 9, 8),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: c.input,
+          border: Border.all(color: c.inputBorder),
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: Padding(
+          padding: const EdgeInsetsDirectional.fromSTEB(14, 12, 6, 4),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            AutoDirText(row.text, style: TextStyle(fontSize: 13, height: 1.5, color: c.foreground)),
+            const SizedBox(height: 8),
+            Row(children: [
+              _MiniIcon(Icons.edit_outlined, s.t('edit'),
+                  () => _editQueued(context, pane, row)),
+              _MiniIcon(Icons.keyboard_arrow_up, s.t('moveUp'),
+                  () => pane?.moveQueued(row.id, -1)),
+              _MiniIcon(Icons.keyboard_arrow_down, s.t('moveDown'),
+                  () => pane?.moveQueued(row.id, 1)),
+              const Spacer(),
+              _MiniIcon(Icons.close, s.t('cancel'), () => pane?.cancelQueued(row.id)),
+              _MiniIcon(Icons.arrow_upward, s.t('sendNow'), () => pane?.sendQueued(row.id)),
+            ]),
+          ]),
+        ),
+      ),
+    ));
+  }
+}
+
+/// Blinking caret under streaming text.
+class _Caret extends StatefulWidget {
+  const _Caret();
+  @override
+  State<_Caret> createState() => _CaretState();
+}
+
+class _CaretState extends State<_Caret> with SingleTickerProviderStateMixin {
+  late final AnimationController _c =
+      AnimationController(vsync: this, duration: const Duration(milliseconds: 900));
+  bool _reduce = false;
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final r = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    if (r != _reduce || !_c.isAnimating) {
+      _reduce = r;
+      if (r) {
+        _c.stop();
+        _c.value = 1.0;
+      } else {
+        _c.repeat(reverse: true);
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ExcludeSemantics(child: Padding(
+        key: const Key('streaming-caret'),
+        padding: const EdgeInsets.only(top: 4),
+        child: FadeTransition(
+          opacity: Tween(begin: 0.25, end: 1.0).animate(_c),
+          child: Container(
+              width: 8, height: 8, decoration: BoxDecoration(shape: BoxShape.circle, color: context.colors.foregroundSubtle)),
+        ),
+      ));
+}
+
+class _InterruptedNote extends StatelessWidget {
+  const _InterruptedNote(this.label);
+  final String label;
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    return Padding(
+      key: const Key('interrupted-note'),
+      padding: const EdgeInsets.only(top: 6),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        Icon(Icons.stop_circle_outlined, size: 14, color: c.foregroundSubtle),
+        const SizedBox(width: 6),
+        Text(label, style: TextStyle(fontSize: 12, color: c.foregroundSubtle)),
+      ]),
+    );
+  }
+}
+
+/// INFERRED: the original library has no message long-press menu (desktop
+/// uses the inline action row; mobile selection uses the selection tooltip).
+/// Per parent decision this is a bottom sheet with the same items as the
+/// inline row, following mobile-ui/bottom-sheet.tsx (drag handle, rounded
+/// top, overlay) via the kit's ReevSheet.
+class _RowAction {
+  const _RowAction(this.key, this.icon, this.label, this.run);
+  final String key;
+  final IconData icon;
+  final String label;
+  final void Function() run;
+}
+
+void _showRowActions(BuildContext context, List<_RowAction> actions) {
+  showReevSheet<void>(
+    context: context,
+    builder: (sheetContext) => ReevSheet(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final a in actions)
+            MinHitTarget(
+              child: InkWell(
+                key: Key('row-action-${a.key}'),
+                borderRadius: BorderRadius.circular(8),
+                onTap: () {
+                  Navigator.of(sheetContext).pop();
+                  a.run();
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                      horizontal: 8, vertical: 12),
+                  child: Row(
+                    children: [
+                      Icon(a.icon,
+                          size: 18,
+                          color: context.colors.foregroundSubtle),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(a.label,
+                            style: TextStyle(
+                                fontSize: 13,
+                                color: context.colors.foreground)),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    ),
+  );
+}

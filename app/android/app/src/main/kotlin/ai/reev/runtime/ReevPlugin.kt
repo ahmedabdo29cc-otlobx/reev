@@ -1,0 +1,212 @@
+// SKELETON, not compiled (Flutter plugin glue, app lane may replace). MethodChannel `reev/runtime`:
+//   start() -> starts the foreground service (call from a user action while the app is visible)
+//   stop()  -> stops it
+//   endpoint() -> {port, token} from process memory, or null before RUNTIME_READY / after stop
+//   notify({kind: approval|done, id, title, text}) -> posts a PRIVATE-visibility notification (generic text only)
+//   notificationsPermission() -> true when POST_NOTIFICATIONS is granted (always true below API 33)
+//   requestNotificationsPermission() -> prompts (API 33+) and returns the grant result
+//   hasAllFilesAccess() -> true when the app may read/write all files (MANAGE_EXTERNAL_STORAGE on API 30+, WRITE_EXTERNAL_STORAGE below)
+//   requestAllFilesAccess() -> opens the system all-files-access screen (API 30+) or prompts (API 29-); returns the CURRENT state,
+//     so callers re-check hasAllFilesAccess() when the app resumes
+//   pickFolder() -> opens the system folder picker and returns {"path": "/storage/emulated/0/..."} or null if cancelled.
+//       Errors: UNSUPPORTED_FOLDER (provider folder with no filesystem path), NO_ACTIVITY, BUSY.
+//   openExternal(path) -> true when the chooser started (ACTION_VIEW via FileProvider content:// URI), false when no app/activity or path unreadable
+//   startState() -> {state: starting|ready|failed|crashed, error?, detail?}: why the hub did not start (service records it) or that it died
+//   resetLocalState() -> stops the hub and deletes engine/agent state, chats and sessions; keeps reev_prefs.json, filesDir/workspace and filesDir/attachments
+//   setSecure(bool) -> FLAG_SECURE on the activity (screens that show keys; also blanks the recents thumbnail)
+// The token only travels over this in-process channel. Never log it or put it in an Intent, prefs or a notification.
+package ai.reev.runtime
+
+import android.app.Activity
+import android.content.Intent
+import android.Manifest
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.DocumentsContract
+import android.provider.Settings
+import android.view.WindowManager
+import io.flutter.embedding.engine.plugins.FlutterPlugin
+import io.flutter.embedding.engine.plugins.activity.ActivityAware
+import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+
+class ReevPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler {
+    private lateinit var ch: MethodChannel
+    private var activity: Activity? = null
+    private var ctx: android.content.Context? = null
+    private var binding: ActivityPluginBinding? = null
+    private var pendingPerm: MethodChannel.Result? = null
+    private val permListener = io.flutter.plugin.common.PluginRegistry.RequestPermissionsResultListener { code, _, res ->
+        if (code != PERM_REQ) return@RequestPermissionsResultListener false
+        pendingPerm?.success(res.isNotEmpty() && res[0] == PackageManager.PERMISSION_GRANTED); pendingPerm = null
+        true
+    }
+    private var pendingStorage: MethodChannel.Result? = null
+    private var pendingPick: MethodChannel.Result? = null
+    private val storageListener = io.flutter.plugin.common.PluginRegistry.RequestPermissionsResultListener { code, _, res ->
+        if (code != PERM_STORAGE) return@RequestPermissionsResultListener false
+        pendingStorage?.success(res.isNotEmpty() && res.all { it == PackageManager.PERMISSION_GRANTED }); pendingStorage = null
+        true
+    }
+    private val resultListener = io.flutter.plugin.common.PluginRegistry.ActivityResultListener { code, resultCode, data ->
+        if (code != PICK_REQ) return@ActivityResultListener false
+        val r = pendingPick; pendingPick = null
+        val uri = data?.data
+        if (r == null) return@ActivityResultListener true
+        if (resultCode != Activity.RESULT_OK || uri == null) { r.success(null); return@ActivityResultListener true }
+        val path = treeUriToPath(uri)
+        if (path == null) r.error("UNSUPPORTED_FOLDER", "This folder has no filesystem path. Pick a folder on internal storage or an SD card.", null)
+        else r.success(mapOf("path" to path))
+        true
+    }
+    /** content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FX -> /storage/emulated/0/Documents/X */
+    private fun treeUriToPath(uri: Uri): String? {
+        if (uri.authority != "com.android.externalstorage.documents") return null
+        val id = try { DocumentsContract.getTreeDocumentId(uri) } catch (e: Exception) { return null }
+        val i = id.indexOf(':'); if (i < 0) return null
+        val vol = id.substring(0, i); val rel = id.substring(i + 1)
+        val base = if (vol == "primary") "/storage/emulated/0" else "/storage/$vol"
+        return if (rel.isEmpty()) base else "$base/$rel"
+    }
+    private fun allFilesGranted(): Boolean =
+        if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
+        else ctx!!.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED &&
+            ctx!!.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    private fun notifGranted(): Boolean = Build.VERSION.SDK_INT < 33 ||
+        ctx!!.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+
+    override fun onAttachedToEngine(b: FlutterPlugin.FlutterPluginBinding) {
+        ctx = b.applicationContext
+        ch = MethodChannel(b.binaryMessenger, "reev/runtime"); ch.setMethodCallHandler(this)
+    }
+    override fun onDetachedFromEngine(b: FlutterPlugin.FlutterPluginBinding) { ch.setMethodCallHandler(null) }
+    override fun onAttachedToActivity(b: ActivityPluginBinding) { activity = b.activity; binding = b; b.addRequestPermissionsResultListener(permListener); b.addRequestPermissionsResultListener(storageListener); b.addActivityResultListener(resultListener) }
+    override fun onDetachedFromActivity() { binding?.removeRequestPermissionsResultListener(permListener); binding?.removeRequestPermissionsResultListener(storageListener); binding?.removeActivityResultListener(resultListener); binding = null; activity = null }
+    override fun onReattachedToActivityForConfigChanges(b: ActivityPluginBinding) { activity = b.activity; binding = b; b.addRequestPermissionsResultListener(permListener); b.addRequestPermissionsResultListener(storageListener); b.addActivityResultListener(resultListener) }
+    override fun onDetachedFromActivityForConfigChanges() { binding?.removeRequestPermissionsResultListener(permListener); binding?.removeRequestPermissionsResultListener(storageListener); binding?.removeActivityResultListener(resultListener); binding = null; activity = null }
+
+    override fun onMethodCall(call: MethodCall, r: MethodChannel.Result) {
+        when (call.method) {
+            "start" -> {
+                // Was unconditional success. Not-allowed / security failures now reach Dart as START_FAILED.
+                try { ctx!!.startForegroundService(Intent(ctx, ReevRuntimeService::class.java)); r.success(null) }
+                catch (t: Throwable) { r.error("START_FAILED", "${t.javaClass.simpleName}: ${t.message}", null) }
+            }
+            "startState" -> {
+                // {state: starting|ready|failed|crashed, error?: text, detail?: native phase text}.
+                // "failed": the service recorded why the hub did not start. "crashed": the engine reports it died after start.
+                val e = ReevRuntimeService.endpoint.get()
+                val err = ReevRuntimeService.startError.get()
+                var native: String? = null; var detail: String? = null
+                try {
+                    val j = org.json.JSONObject(ReevNative.state())
+                    native = j.optString("state"); detail = j.optString("detail").ifEmpty { null }
+                } catch (_: Throwable) {}
+                val state = when {
+                    err != null -> "failed"
+                    e != null && native == "crashed" -> "crashed"
+                    e != null -> "ready"
+                    else -> "starting"
+                }
+                r.success(mapOf("state" to state, "error" to (err ?: if (state == "crashed") detail else null), "detail" to detail))
+            }
+            "resetLocalState" -> {
+                // "Clear the engine, keep my stuff": stops the hub, then deletes ONLY the named engine state and scratch under
+                // filesDir (RESET_DELETE, all regenerated at the next start) and empties cacheDir. Everything else is untouched:
+                // workspace/, attachments/, user-roots.json, active-workspace.json, agent/sessions, agent/harness.json,
+                // agent/settings.json, workflows/, agent/auth/, reev_prefs.json. dataDir (.zcode/hub-secret) is never touched.
+                val c: android.content.Context? = ctx ?: activity
+                if (c == null) r.error("RESET_FAILED", "no context", null)
+                else try {
+                    try { c.stopService(android.content.Intent(c, ReevRuntimeService::class.java)) } catch (_: Throwable) {}
+                    try { ReevNative.stop() } catch (_: Throwable) {}
+                    ReevRuntimeService.endpoint.set(null)
+                    ReevRuntimeService.startError.set(null)
+                    var ok = true
+                    for (rel in RESET_DELETE) {
+                        val f = java.io.File(c.filesDir, rel)
+                        // Never follow a path out of filesDir.
+                        if (!f.canonicalPath.startsWith(c.filesDir.canonicalPath + java.io.File.separator)) continue
+                        if (f.exists() && !f.deleteRecursively()) ok = false
+                    }
+                    c.cacheDir.listFiles()?.forEach { if (!it.deleteRecursively()) ok = false }
+                    r.success(ok)
+                } catch (t: Throwable) { r.error("RESET_FAILED", t.message ?: t.javaClass.simpleName, null) }
+            }
+            "stop" -> { ctx!!.stopService(Intent(ctx, ReevRuntimeService::class.java)); r.success(null) }
+            "endpoint" -> {
+                val e = ReevRuntimeService.endpoint.get()
+                r.success(e?.let { mapOf("port" to it.port, "token" to it.token) })
+            }
+            "notify" -> {
+                val id = call.argument<Int>("id") ?: 1
+                val title = call.argument<String>("title") ?: ""
+                val text = call.argument<String>("text") ?: ""
+                if (call.argument<String>("kind") == "approval") ReevNotifier.approval(ctx!!, id, title, text)
+                else ReevNotifier.done(ctx!!, id, title, text)
+                r.success(null)
+            }
+            "notificationsPermission" -> r.success(notifGranted())
+            "requestNotificationsPermission" -> {
+                val a = activity
+                if (notifGranted()) r.success(true)
+                else if (a == null || pendingPerm != null) r.success(false)
+                else { pendingPerm = r; a.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), PERM_REQ) }
+            }
+            "hasAllFilesAccess" -> r.success(allFilesGranted())
+            "requestAllFilesAccess" -> {
+                val a = activity
+                if (allFilesGranted()) r.success(true)
+                else if (a == null) r.success(false)
+                else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val uri = android.net.Uri.parse("package:" + a.packageName)
+                    try { a.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, uri)) }
+                    catch (e: Exception) { a.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
+                    r.success(false)
+                } else if (pendingStorage != null) r.success(false)
+                else { pendingStorage = r; a.requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE), PERM_STORAGE) }
+            }
+            "openExternal" -> {
+                val a = activity
+                val path = call.argument<String>("path")
+                if (a == null || path == null) r.success(false)
+                else try {
+                    val f = java.io.File(path)
+                    val uri = androidx.core.content.FileProvider.getUriForFile(a, a.packageName + ".reevfiles", f)
+                    val mime = android.webkit.MimeTypeMap.getSingleton()
+                        .getMimeTypeFromExtension(f.extension.lowercase()) ?: "*/*"
+                    val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    val chooser = Intent.createChooser(view, null)
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    chooser.clipData = android.content.ClipData.newRawUri(f.name, uri)
+                    a.startActivity(chooser)
+                    r.success(true)
+                } catch (e: Exception) { r.success(false) }
+            }
+            "pickFolder" -> {
+                val a = activity
+                if (a == null) r.error("NO_ACTIVITY", "no foreground activity", null)
+                else if (pendingPick != null) r.error("BUSY", "a folder picker is already open", null)
+                else { pendingPick = r; a.startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_REQ) }
+            }
+            "setSecure" -> {
+                val on = call.argument<Boolean>("on") == true
+                activity?.runOnUiThread {
+                    if (on) activity?.window?.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+                    else activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+                r.success(null)
+            }
+            else -> r.notImplemented()
+        }
+    }
+    companion object { private const val PERM_REQ = 7301; private const val PERM_STORAGE = 7302; private const val PICK_REQ = 7303
+        /** The only filesDir paths resetLocalState deletes (engine state and scratch; all regenerate). */
+        private val RESET_DELETE = listOf(
+            "agent/usage.db", "agent/route_outcomes.db", "agent/recall.sqlite", "agent/mailbox",
+            "snapshots", "empty-openssl.cnf", "selftest.txt") }
+}

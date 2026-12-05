@@ -1,0 +1,408 @@
+version: 2.1
+# CircleCI lane for wip-stack: Dart/Flutter test gates + golden renders.
+# NO APK is built on push (standing order: nothing gets built or published
+# until Ahmed says "build"). Per-arch debug APKs (arm64 + x86_64) live in the
+# on-demand-apk workflow, gated on the build_apk pipeline parameter - trigger
+# it from the CircleCI "Trigger pipeline" button with build_apk=true.
+# Chosen over GitHub Actions (runner allocation failing on the account) and
+# Codemagic (app cannot see codemagic.yaml).
+#
+# Manual intent: NO scheduled triggers are defined. Jobs are filtered to run
+# on branch wip-stack only; every other branch is skipped.
+
+parameters:
+  build_apk:
+    type: boolean
+    default: false
+  # debug = JIT kernel_blob + debug engine (largest); profile/release = AOT
+  # snapshots, no Vulkan validation layer, tree-shaken icons. Release signing
+  # uses the debug key (already configured in app/build.gradle.kts), so it
+  # installs over the debug build.
+  apk_mode:
+    type: enum
+    enum: ["debug", "profile", "release"]
+    default: "release"
+
+jobs:
+  # Quality gates. --no-fatal-infos --no-fatal-warnings: lint noise reports
+  # but does not fail; error-level diagnostics still exit 1 (verified locally
+  # on Flutter 3.50.1). No Android SDK, NDK or Rust needed.
+  dart-gates:
+    docker:
+      - image: cimg/android:2024.01.1
+    # large, not medium: on medium (4 GB) the Dart test step was killed
+    # silently mid-suite on pipeline #43 (log ends without a summary), the
+    # same memory ceiling the local box hit. 8 GB keeps the gates honest.
+    resource_class: large
+    environment:
+      # The ws fixture tests default to ../../reev/crates/... (a Flutter-only
+      # sibling layout); in this repo the fixtures live in the Rust crate.
+      REEV_FIXTURES: /home/circleci/project/backend/crates/reev-protocol/tests/fixtures
+    steps:
+      - checkout
+      - restore_cache:
+          name: Flutter SDK cache
+          key: v1-flutter-sdk
+      - run:
+          name: Flutter SDK (stable)
+          command: |
+            set -e
+            if [ ! -x "$HOME/flutter/bin/flutter" ]; then
+              git clone --depth 1 -b stable https://github.com/flutter/flutter.git "$HOME/flutter"
+            fi
+            echo 'export PATH="$HOME/flutter/bin:$PATH"' >> "$BASH_ENV"
+            export PATH="$HOME/flutter/bin:$PATH"
+            flutter --version
+      - save_cache:
+          name: Save Flutter SDK cache
+          key: v1-flutter-sdk
+          paths:
+            - ~/flutter
+      - run:
+          name: Dart pub get
+          command: |
+            set -e
+            for d in packages/* app; do (cd "$d" && flutter pub get); done
+      - run:
+          name: Dart analyze
+          command: |
+            rc=0
+            for d in packages/reev_l10n packages/reev_session_pane packages/reev_design packages/reev_composer app; do
+              echo "=== analyze $d"
+              (cd "$d" && flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings) || rc=1
+            done
+            exit $rc
+      - run:
+          name: Dart test
+          command: |
+            set -e
+            # teed to dart-test.log (stored below) so the FIRST exception
+            # survives; the log viewer only tails. --reporter expanded prints
+            # full failures inline.
+            exec > >(tee dart-test.log) 2>&1
+            rc=0
+            for d in packages/reev_l10n packages/reev_session_pane packages/reev_design packages/reev_composer packages/reev_state app; do
+              echo "=== test $d"
+              (cd "$d" && flutter test --no-pub --reporter expanded) || rc=1
+            done
+            if [ $rc -ne 0 ]; then
+              echo "=== FIRST FAILURE (from dart-test.log)"
+              grep -n -m1 -B2 -A25 "Some tests failed\|\[E\]" dart-test.log || true
+            fi
+            exit $rc
+      - store_artifacts:
+          path: dart-test.log
+          destination: dart-test.log
+      # reev_settings as its own steps so its result is attributed separately
+      # and one package's red does not hide the rest.
+      - run:
+          name: Dart analyze (reev_settings)
+          command: |
+            cd packages/reev_settings && flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings
+      - run:
+          name: Dart test (reev_settings)
+          command: |
+            cd packages/reev_settings && flutter test --no-pub
+
+  # ON DEMAND ONLY (build_apk=true). Per-architecture APKs: he installs the
+  # arm64 file; x86_64 keeps building for the emulator lane but is never sent
+  # to him. Two separate target-platform builds, NOT --split-per-abi: the app
+  # module pins ndk abiFilters (arm64-v8a, x86_64) and gradle rejects
+  # splits.abi filters on top of that ("Conflicting configuration").
+  build-per-arch-debug-apk:
+    docker:
+      # cimg/android ships JDK 17 + Android SDK + sdkmanager. SDK 36 and the
+      # NDK pins below are installed in a cached step.
+      - image: cimg/android:2024.01.1
+    # Largest Docker resource class on the free plan: 4 vCPU / 8 GB. Memory is
+    # what killed the local box build (~830 MB available); 8 GB matches what
+    # the GitHub ubuntu runners provided when they worked.
+    resource_class: large
+    environment:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      NDK_PACKAGE: "ndk;28.2.13676358"   # r28c, matches emu.yml / codemagic.yaml
+    steps:
+      - checkout
+
+      - restore_cache:
+          name: Flutter SDK cache
+          key: v1-flutter-sdk
+      - run:
+          name: Flutter SDK (stable)
+          command: |
+            set -e
+            if [ ! -x "$HOME/flutter/bin/flutter" ]; then
+              git clone --depth 1 -b stable https://github.com/flutter/flutter.git "$HOME/flutter"
+            fi
+            echo 'export PATH="$HOME/flutter/bin:$PATH"' >> "$BASH_ENV"
+            export PATH="$HOME/flutter/bin:$PATH"
+            flutter --version
+      - save_cache:
+          name: Save Flutter SDK cache
+          key: v1-flutter-sdk
+          paths:
+            - ~/flutter
+
+      - restore_cache:
+          name: Android SDK components cache (platform 35+36, build-tools 36, CMake, NDKs)
+          key: v2-android-sdk-36
+      - run:
+          name: Android SDK 36 + NDK r28c (+ Flutter-pinned NDK/compileSdk)
+          command: |
+            set -e
+            export PATH="$HOME/flutter/bin:$PATH"
+            SDK="${ANDROID_HOME:-$HOME/Android/sdk}"
+            SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+            # stdin from < <(yes), not `yes |`: under bash -eo pipefail a pipeline
+            # with yes dies with 141 (SIGPIPE) the moment sdkmanager exits.
+            "$SDKM" --licenses >/dev/null < <(yes) || true
+            # cmake;3.22.1 ships Ninja in $ANDROID_HOME/cmake/3.22.1/bin, the
+            # location AGP probes for the :jni externalNativeBuild (package:jni's
+            # module; no version pin in-tree, so the SDK default is fine).
+            # platforms;android-35: AGP auto-installs it for plugin modules;
+            # installing it here saves that per-run download.
+            PKGS="platforms;android-36 platforms;android-35 build-tools;36.0.0 cmake;3.22.1 $NDK_PACKAGE"
+            # Flutter pins its own compileSdk/NDK in the Gradle plugin; install
+            # whatever this Flutter version asks for so gradle finds it.
+            FCOMPILE=$(grep -rhoP 'compileSdk(Version)?\s*[:=]\s*\K[0-9]+' "$HOME/flutter/packages/flutter_tools/gradle" 2>/dev/null | sort -u | head -1 || true)
+            # if-form, not `a && b && c`: a false test would exit 1 and set -e
+            # would kill the step for a non-reason.
+            if [ -n "$FCOMPILE" ] && [ "$FCOMPILE" != "36" ]; then PKGS="$PKGS platforms;android-$FCOMPILE"; fi
+            FNDK=$(grep -rhoP 'ndkVersion\s*[:=]?\s*"\K[0-9][0-9.]+' "$HOME/flutter/packages/flutter_tools/gradle" 2>/dev/null | sort -u | head -1 || true)
+            if [ -n "$FNDK" ] && [ "$FNDK" != "28.2.13676358" ]; then PKGS="$PKGS ndk;$FNDK"; fi
+            echo "installing: $PKGS"
+            "$SDKM" $PKGS >/dev/null < <(yes)
+            ls "$SDK/platforms" "$SDK/ndk"
+      - save_cache:
+          name: Save Android SDK components cache
+          key: v2-android-sdk-36
+          paths:
+            - /opt/android/sdk/platforms
+            - /opt/android/sdk/build-tools
+            - /opt/android/sdk/cmake
+            - /opt/android/sdk/ndk
+
+      - restore_cache:
+          name: Cargo cache (registry + target + toolchain)
+          key: v1-cargo-{{ checksum "backend/Cargo.lock" }}
+      - restore_cache:
+          name: apt package cache (libclang for bindgen)
+          key: v1-apt-libclang-1
+      - run:
+          name: libclang for bindgen (rquickjs-sys)
+          command: |
+            set -e
+            # rquickjs-sys runs bindgen at build time and panics without libclang;
+            # cimg/android ships none. Debs are cached in ~/apt-debs so repeat
+            # runs skip apt-get update+download entirely.
+            if [ -f "$HOME/apt-debs/.complete" ]; then
+              sudo dpkg -i "$HOME"/apt-debs/*.deb >/dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -yf; }
+            else
+              sudo apt-get update -qq
+              sudo apt-get install -y --download-only libclang-dev
+              mkdir -p "$HOME/apt-debs"
+              cp /var/cache/apt/archives/*.deb "$HOME/apt-debs/"
+              touch "$HOME/apt-debs/.complete"
+              sudo dpkg -i "$HOME"/apt-debs/*.deb >/dev/null 2>&1 || sudo apt-get install -yf
+            fi
+            # find -print -quit, not `find | head -1`: head closing the pipe
+            # early SIGPIPEs find into exit 141 under pipefail.
+            LIBCLANG_PATH=$(dirname "$(find /usr/lib -name 'libclang*.so*' -print -quit)")
+            echo "LIBCLANG_PATH=$LIBCLANG_PATH"
+            echo "export LIBCLANG_PATH=$LIBCLANG_PATH" >> "$BASH_ENV"
+            ls "$LIBCLANG_PATH"
+      - save_cache:
+          name: Save apt package cache
+          key: v1-apt-libclang-1
+          paths:
+            - ~/apt-debs
+      - run:
+          name: Rust toolchain (1.90.0 + android targets)
+          command: |
+            set -e
+            if ! command -v rustup >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.90.0
+            fi
+            . "$HOME/.cargo/env"
+            echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> "$BASH_ENV"
+            rustup default 1.90.0
+            rustup target add aarch64-linux-android x86_64-linux-android
+            command -v cargo-ndk >/dev/null 2>&1 || cargo install cargo-ndk --locked
+      - run:
+          name: cargo ndk reev-android (arm64-v8a + x86_64)
+          no_output_timeout: 30m
+          command: |
+            set -e
+            . "$HOME/.cargo/env"
+            # Size diet for the on-demand build only (job env above keeps LTO
+            # off / 16 CGUs for fast iteration; this workflow never runs on
+            # push): strip symbols and optimize across crates.
+            export CARGO_PROFILE_RELEASE_STRIP=symbols
+            export CARGO_PROFILE_RELEASE_LTO=fat
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+            SDK="${ANDROID_HOME:-$HOME/Android/sdk}"
+            export ANDROID_NDK_HOME="$SDK/ndk/28.2.13676358"
+            echo "using ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+            cd backend
+            cargo ndk -t arm64-v8a -o ../jniLibs build --release -p reev-android --no-default-features
+            cargo ndk -t x86_64 -o ../jniLibs build --release -p reev-android --no-default-features
+            ls -laR ../jniLibs
+            mkdir -p ../app/android/app/src/main/jniLibs
+            cp -r ../jniLibs/* ../app/android/app/src/main/jniLibs/
+      - save_cache:
+          name: Save cargo cache
+          key: v1-cargo-{{ checksum "backend/Cargo.lock" }}
+          paths:
+            - ~/.cargo/registry
+            - ~/.cargo/git
+            - ~/.cargo/bin
+            - ~/.rustup/toolchains
+            - backend/target
+
+      - run:
+          name: Dart pub get
+          command: |
+            set -e
+            for d in packages/* app; do (cd "$d" && flutter pub get); done
+      - run:
+          name: per-architecture << pipeline.parameters.apk_mode >> APKs (arm64 + x86_64)
+          no_output_timeout: 30m
+          command: |
+            set -e
+            MODE="<< pipeline.parameters.apk_mode >>"
+            # Wipe the whole app build tree before EACH build: gradle's
+            # incremental zip writer reuses in-place packaging state (outputs
+            # AND intermediates); on pipeline #29 it again left ~79 MB of dead
+            # bytes in the arm64 APK even with flutter-apk/ wiped, and the
+            # size guard caught it.
+            rm -rf app/build/app
+            cd app && flutter build apk --$MODE --target-platform android-arm64
+            cd .. && cp app/build/app/outputs/flutter-apk/app-$MODE.apk reev-arm64-v8a-$MODE.apk
+            # Stop the gradle daemon between per-arch builds: two sequential
+            # flutter builds in one job OOM-killed the daemon on the x64 build
+            # (pipeline #61, "Gradle build daemon disappeared unexpectedly").
+            (cd app/android && ./gradlew --stop) || true
+            rm -rf app/build/app
+            cd app && flutter build apk --$MODE --target-platform android-x64
+            cd .. && cp app/build/app/outputs/flutter-apk/app-$MODE.apk reev-x86_64-$MODE.apk
+            app/android/scripts/check_apk_abis.sh reev-arm64-v8a-$MODE.apk "arm64-v8a"
+            app/android/scripts/check_apk_abis.sh reev-x86_64-$MODE.apk "x86_64"
+            ls -l reev-arm64-v8a-$MODE.apk reev-x86_64-$MODE.apk
+            sha256sum reev-arm64-v8a-$MODE.apk reev-x86_64-$MODE.apk
+            # Builtin-skills bundle must ride inside the APK (ReevBuiltinSkills seeds
+            # the device from assets/builtin_skills/). Count and index must be visible.
+            unzip -l reev-arm64-v8a-<< pipeline.parameters.apk_mode >>.apk | grep -c "assets/builtin_skills/" || true
+            unzip -l reev-arm64-v8a-<< pipeline.parameters.apk_mode >>.apk | grep "assets/builtin_skills/index.json" || true
+      - run:
+          name: APK size report (category rollup + top 40 per APK)
+          command: |
+            app/android/scripts/apk_size_report.sh reev-arm64-v8a-<< pipeline.parameters.apk_mode >>.apk
+            app/android/scripts/apk_size_report.sh reev-x86_64-<< pipeline.parameters.apk_mode >>.apk
+      - store_artifacts:
+          path: reev-arm64-v8a-<< pipeline.parameters.apk_mode >>.apk
+          destination: reev-arm64-v8a-<< pipeline.parameters.apk_mode >>.apk
+      - store_artifacts:
+          path: reev-x86_64-<< pipeline.parameters.apk_mode >>.apk
+          destination: reev-x86_64-<< pipeline.parameters.apk_mode >>.apk
+
+  # Flutter-only render lane (heavy compute stays on CircleCI, and a render failure must never block the APK job). Runs golden
+  # and shot tests with --update-goldens and stores the PNGs as artifacts.
+  # No Android SDK, NDK or Rust needed. parallelism 1 until the render set is
+  # known to be big: shards only save wall-clock, not credits (each shard
+  # re-pays its own setup), and the free plan caps at 30 concurrent jobs.
+  golden-render:
+    docker:
+      - image: cimg/android:2024.01.1
+    resource_class: medium
+    parallelism: 1
+    steps:
+      - checkout
+      - restore_cache:
+          name: Flutter SDK cache
+          key: v1-flutter-sdk
+      - run:
+          name: Flutter SDK (stable)
+          command: |
+            set -e
+            if [ ! -x "$HOME/flutter/bin/flutter" ]; then
+              git clone --depth 1 -b stable https://github.com/flutter/flutter.git "$HOME/flutter"
+            fi
+            echo 'export PATH="$HOME/flutter/bin:$PATH"' >> "$BASH_ENV"
+            export PATH="$HOME/flutter/bin:$PATH"
+            flutter --version
+      - save_cache:
+          name: Save Flutter SDK cache
+          key: v1-flutter-sdk
+          paths:
+            - ~/flutter
+      - run:
+          name: Dart pub get
+          command: |
+            set -e
+            for d in packages/* app; do (cd "$d" && flutter pub get); done
+      - run:
+          name: render goldens/shots (shard $CIRCLE_NODE_INDEX of $CIRCLE_NODE_TOTAL)
+          command: |
+            set -e
+            # Whole step teed to render.log (stored as an artifact below) so the
+            # FIRST exception survives; the log viewer only tails the output.
+            # --reporter expanded prints full failures inline.
+            exec > >(tee render.log) 2>&1
+            OUT="renders/shard-$CIRCLE_NODE_INDEX"
+            mkdir -p "$OUT"
+            for d in packages/reev_session_pane packages/reev_design packages/reev_composer packages/reev_settings app; do
+              [ -d "$d/test" ] || continue
+              FILES=$(cd "$d" && circleci tests glob "test/**/*golden*_test.dart" "test/**/*shot*_test.dart" | circleci tests split --split-by=timings)
+              [ -n "$FILES" ] || continue
+              echo "=== $d: $FILES"
+              (cd "$d" && flutter test --no-pub --update-goldens --reporter expanded $FILES)
+              mkdir -p "$OUT/$d"
+              cp -r "$d/test/goldens" "$OUT/$d/" 2>/dev/null || true
+            done
+            cp -r /tmp/shot "$OUT/shot" 2>/dev/null || true
+            find "$OUT" -name '*.png' | wc -l
+      - run:
+          name: package renders + log (zip)
+          when: always
+          command: |
+            if ! command -v zip >/dev/null 2>&1; then
+              sudo apt-get update -qq && sudo apt-get install -y -qq zip
+            fi
+            zip -rq renders.zip renders render.log 2>/dev/null || true
+            ls -la renders.zip 2>/dev/null || true
+      - store_artifacts:
+          path: render.log
+          destination: render.log
+      - store_artifacts:
+          path: renders.zip
+          destination: renders.zip
+      - store_artifacts:
+          path: renders
+          destination: renders
+
+workflows:
+  version: 2
+  wip-stack:
+    # Runs on pushes to branch wip-stack only; no scheduled triggers.
+    # Both jobs start together (no requires): a render failure can never block
+    # the test gates.
+    jobs:
+      - dart-gates:
+          filters:
+            branches:
+              only: wip-stack
+      - golden-render:
+          filters:
+            branches:
+              only: wip-stack
+  on-demand-apk:
+    # Only runs when triggered with the build_apk pipeline parameter set to
+    # true (CircleCI "Trigger pipeline" button / API). Never on plain pushes.
+    when: << pipeline.parameters.build_apk >>
+    jobs:
+      - build-per-arch-debug-apk:
+          filters:
+            branches:
+              only: wip-stack

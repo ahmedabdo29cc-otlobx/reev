@@ -1,0 +1,1589 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:reev_l10n/reev_l10n.dart';
+import 'package:reev_session_pane/reev_session_pane.dart' as pane;
+import 'package:reev_state/reev_state.dart' as rs;
+
+import '../shell/access_mode.dart';
+import '../shell/workflow_permission_header.dart';
+import '../shell/hub_boot.dart';
+
+String _normOptionName(String s) =>
+    s.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+
+/// Reference `getPermissionOptionDisplayKind` (permissionRequest.ts).
+String _permissionDisplayKind(String kind) {
+  final k = kind.trim().toLowerCase();
+  final allow = k.contains('allow') || k.contains('approve');
+  final reject = k.contains('reject') || k.contains('deny');
+  if (allow && k.contains('always')) return 'allowAlways';
+  if (allow) return 'allowOnce';
+  if (reject && k.contains('always')) return 'rejectAlways';
+  if (reject) return 'rejectOnce';
+  return 'custom';
+}
+
+/// Reference `GENERIC_PERMISSION_OPTION_NAMES`.
+const _genericOptionNames = <String, Set<String>>{
+  'allowOnce': {'allow', 'allow once', 'approve'},
+  'allowAlways': {'always allow', 'allow always', 'approve always'},
+  'rejectOnce': {'deny', 'deny once', 'reject', 'reject once'},
+  'rejectAlways': {'always deny', 'deny always', 'always reject', 'reject always'},
+};
+
+/// Localized label for an engine permission option, a phone port of the
+/// original's PermissionDialog label resolution:
+/// 1. known engine option NAMES map to i18n (GLOBAL_PERMISSION_OPTION_NAME_LABELS);
+/// 2. custom-kind or non-generic names keep the engine's own name verbatim
+///    (e.g. switch_mode options, which share the allow_always kind);
+/// 3. generic kinds localize (Allow / Always allow / Deny / Always deny).
+/// The scope==command allowCommand variant needs the preview scope, which the
+/// wire payload does not carry to the phone; skipped on purpose.
+String? permissionOptionLabel(ReevL10n r, String kind, String engineName) {
+  final name = _normOptionName(engineName);
+  final known = switch (name) {
+    'full access' => r.chatPermissionFullAccess,
+    'always allow in this project' => r.chatPermissionAllowForProject,
+    'always allow computer use in this project' =>
+      r.chatPermissionCuaAllowForProject,
+    'always allow in this session' => r.chatPermissionWorkflowAllowForSession,
+    _ => null,
+  };
+  if (known != null) return known;
+  final dk = _permissionDisplayKind(kind);
+  if (name.isNotEmpty &&
+      (dk == 'custom' || !(_genericOptionNames[dk]!.contains(name)))) {
+    return engineName;
+  }
+  return switch (dk) {
+    'allowOnce' => r.chatPermissionApprove,
+    'allowAlways' => r.chatPermissionApproveAlways,
+    'rejectOnce' => r.chatPermissionDeny,
+    'rejectAlways' => r.chatPermissionDenyAlways,
+    _ => engineName,
+  };
+}
+
+/// Adapts a reev_state conversation to the session pane's controller.
+///
+/// The pane gets a light row skeleton (ids, kinds, text for user and assistant
+/// rows, so its grouping and header logic work). The real rendering of every
+/// row goes through [rawRow] + reev_timeline_rows in the pane's rowBuilder,
+/// and the composer through reev_composer in composerBuilder. So this class
+/// only owns state mapping and the few commands the pane itself triggers.
+/// The dock renders detail verbatim as a one-line meta row: keep only short
+/// single-line text (cap 80, ellipsis when longer); drop multi-line / JSON-ish.
+String? dockDetail(Object? raw) {
+  if (raw is! String) return null;
+  final t = raw.trim();
+  if (t.isEmpty || t.contains('\n') || t.contains('\r')) return null;
+  if (t.startsWith('{') || t.startsWith('[')) return null;
+  return t.length <= 80 ? t : '${t.substring(0, 79)}\u2026';
+}
+
+class StateSessionController implements pane.SessionPaneController {
+  StateSessionController({
+    required this.sessionId,
+    required this.loadOlderFn,
+    required this.stopFn,
+    this.resolveFn,
+    this.resolveContentFn,
+    this.resolveUserInputFn,
+    this.queueCommandFn,
+    this.hookCommandFn,
+    this.cancelWorkFn,
+    this.modeCommandFn,
+    this.editUserQueryFn,
+    this.retryTurnFn,
+    this.forkAssistantFn,
+    this.setAutoDrainFn,
+    this.reconnectFn,
+    this.modelPickerFn,
+    this.modelActionLabelFn,
+    this.reasoningLevelTextFn,
+    this.quotaTextFn,
+    this.quotaActionLabelFn,
+    this.quotaActionFn,
+    this.permOptionLabelFn,
+    this.showReasoningFn,
+    this.usageFn,
+    this.hookGateEnabled = false,
+    this.pendingLedger,
+    this.events,
+    this.hubBootedAtFn,
+    DateTime Function()? now,
+  }) : _now = now ?? DateTime.now {
+    _evSub = events?.listen(_onHubEvent);
+  }
+
+  /// Persisted ids of commands sent but never confirmed. Null in tests.
+  final rs.PendingCommandsLedger? pendingLedger;
+
+  /// Receives the session's context usage whenever the snapshot carries it.
+  /// The composer's ring reads `TaskRuntime.usage`, and nothing ever called
+  /// `setUsage`, so the ring was permanently empty (no arc, no number, no
+  /// popover). Null in tests.
+  final void Function(int used, int size)? usageFn;
+
+  /// Hub event stream (WS client events). Engine banners arrive here as
+  /// `session.updated` (payload.kind context_cleared | history_context).
+  final Stream<({String name, Object? payload})>? events;
+
+  /// When the embedded hub (which also runs the turn) was started in this
+  /// process. A turn cannot outlive it: after a force-stop the engine restores
+  /// the session with `control.canStop` still true for a turn that died with
+  /// the process, which is what painted a live Working bar and a Running tool
+  /// card over an orphaned turn (device, f4f0693). Null for a remote hub,
+  /// where the run really can survive this process.
+  final DateTime? Function()? hubBootedAtFn;
+  StreamSubscription<({String name, Object? payload})>? _evSub;
+
+  /// Engine payload banners by id (spec: payload.detail.banner
+  /// {id, level, code, text:{ar,en}, params, dismissible}).
+  final Map<String, pane.SessionBanner> _engineBanners = {};
+
+  /// One banner id for the engine's model-config failure, so the two events
+  /// it sends for the same failure (session.updated kind model_error, then
+  /// turn.failed) collapse into one banner instead of stacking twice.
+  static const _modelConfigBannerId = 'model_config';
+
+  /// The model the banner was raised for. When the session's saved model
+  /// changes, the banner's whole point is gone: the user picked another one.
+  String? _modelConfigBannerModel;
+
+  /// The engine's own instruction for a model-config failure
+  /// (engine.rs:1257, wire.rs:612-625). The safe discriminator is this
+  /// prefix: detail.kind "config" is shared with other config errors, and a
+  /// turn.failed message carries it behind "model error (config): ".
+  static String? _chooseModelMessage(String raw) {
+    const prefix = 'Choose a model:';
+    var m = raw.trim();
+    const wrapped = 'model error (config): ';
+    final i = m.indexOf(wrapped);
+    if (i >= 0) m = m.substring(i + wrapped.length).trim();
+    return m.startsWith(prefix) ? m : null;
+  }
+
+  /// Codes for the reasoning-level rejections. The engine names them in the
+  /// message it sends (`model error (reasoning-level-missing: ...)` on
+  /// turn.failed, `reasoning-level-missing: ...` on session.updated kind
+  /// model_error). They are structured tokens, not prose: the banner is
+  /// localized here instead of echoing the engine's English detail (device,
+  /// f4f0693: a raw `reasoning-level-missing: ... allowed: disabled, enabled`
+  /// reached the transcript).
+  static const _levelCodes = <String>[
+    'reasoning-level-missing',
+    'reasoning-level-not-supported',
+  ];
+
+  /// The engine puts the code in `detail.kind`, never in the message
+  /// (engine.rs:1486 -> wire.rs:623-625). Matching the message was the reason
+  /// the banner never fired on a real payload: only the fixtures carried the
+  /// code there. turn.failed is rebuilt without a kind, so the message stays
+  /// as a fallback for that path.
+  static String? _levelCode(String? kind, String raw) {
+    final k = (kind ?? '').trim();
+    if (_levelCodes.contains(k)) return k;
+    for (final c in _levelCodes) {
+      if (raw.contains(c)) return c;
+    }
+    return null;
+  }
+
+  /// "providerId/modelId" of the session's saved model, or null when the
+  /// snapshot carries no settings yet.
+  String? _currentModelRef() {
+    final rest = _lastConv?.snapshot?.rest;
+    if (rest == null) return null;
+    final settings = rest['settings'];
+    if (settings is! Map) return null;
+    final model = settings['model'];
+    if (model is! Map) return null;
+    final cur = model['current'];
+    if (cur is! Map) return null;
+    final refRaw = cur['ref'];
+    final ref = refRaw is Map ? refRaw : cur;
+    final pid = '${ref['providerId'] ?? ''}';
+    final mid = '${ref['modelId'] ?? ''}';
+    if (pid.isEmpty && mid.isEmpty) return null;
+    return '$pid/$mid';
+  }
+
+  /// Drops the model-config banner once the saved model is a different one.
+  /// The first snapshot after the banner (settings not loaded when it
+  /// arrived) only records the baseline; it never clears the banner it just
+  /// could not compare against.
+  void _clearModelConfigOnModelChange() {
+    if (!_engineBanners.containsKey(_modelConfigBannerId) &&
+        !_engineBanners.containsKey(_reasoningLevelBannerId)) {
+      return;
+    }
+    final now = _currentModelRef();
+    if (now == null) return;
+    final was = _modelConfigBannerModel;
+    if (was == null) {
+      _modelConfigBannerModel = now;
+      return;
+    }
+    if (now == was) return;
+    _engineBanners.remove(_modelConfigBannerId);
+    _engineBanners.remove(_reasoningLevelBannerId);
+    _modelConfigBannerModel = null;
+  }
+
+  void _setModelConfigBanner(String message) {
+    _modelConfigBannerModel = _currentModelRef();
+    _engineBanners[_modelConfigBannerId] = pane.SessionBanner(
+      _modelConfigBannerId,
+      message,
+      isError: true,
+      dismissible: true,
+      iconDismiss: true,
+      modelConfig: true,
+      modelActionLabel: modelActionLabelFn?.call(),
+    );
+    _refresh();
+  }
+
+  /// A reasoning-level rejection gets its own banner id: it is fixed by
+  /// changing the level (or the model), and its copy is ours, not the
+  /// engine's English detail.
+  static const _reasoningLevelBannerId = 'model_reasoning_level';
+
+  void _setReasoningLevelBanner(String code) {
+    final text = reasoningLevelTextFn?.call(code);
+    if (text == null || text.isEmpty) return;
+    _modelConfigBannerModel = _currentModelRef();
+    _engineBanners[_reasoningLevelBannerId] = pane.SessionBanner(
+      _reasoningLevelBannerId,
+      text,
+      isError: true,
+      dismissible: true,
+      iconDismiss: true,
+      // Same affordance as the model-config banner: the action opens the
+      // model editor, where the level and the model are both set.
+      modelConfig: true,
+      modelActionLabel: modelActionLabelFn?.call(),
+    );
+    _refresh();
+  }
+
+  void _onHubEvent(({String name, Object? payload}) e) {
+    if (e.name == 'turn.failed') {
+      // The same failure's second event: a turn error whose message carries
+      // the model-config instruction. Anything else on turn.failed is left
+      // alone (the conversation's own error state owns those).
+      final p = e.payload;
+      if (p is! Map) return;
+      final err = p['error'];
+      if (err is! Map) return;
+      final raw = '${err['message'] ?? ''}';
+      final lvl = _levelCode(null, raw);
+      if (lvl != null) {
+        _setReasoningLevelBanner(lvl);
+        return;
+      }
+      final m = _chooseModelMessage(raw);
+      if (m != null) _setModelConfigBanner(m);
+      return;
+    }
+    if (e.name != 'session.updated') return;
+    final p = e.payload;
+    if (p is! Map) return;
+    // The banner itself is the signal, not the kind: context_cleared and
+    // history_context are the two the reference shipped with, but the engine
+    // also reports a model-config error this way, and a kind whitelist here
+    // dropped it before anyone read detail.banner.
+    final detail = p['detail'];
+    if (detail is! Map) return;
+    if (p['kind'] == 'model_error') {
+      final raw = '${detail['message'] ?? ''}';
+      // detail.kind carries the engine's code (reasoning-level-missing and
+      // friends); p['kind'] is the envelope ('model_error').
+      final lvl = _levelCode('${detail['kind'] ?? ''}', raw);
+      if (lvl != null) {
+        _setReasoningLevelBanner(lvl);
+        return;
+      }
+      final m = _chooseModelMessage(raw);
+      if (m != null) _setModelConfigBanner(m);
+      return;
+    }
+    final banner = detail['banner'];
+    if (banner is! Map) return;
+    final id = banner['id'];
+    if (id is! String || id.isEmpty) return;
+    final text = banner['text'];
+    final t = text is Map ? text : const {};
+    // Spec: message = text.ar (engine ships Arabic-first copy).
+    var message = '${t['ar'] ?? t['en'] ?? ''}';
+    final params = banner['params'];
+    if (params is Map) {
+      for (final en in params.entries) {
+        message = message.replaceAll('{${en.key}}', '${en.value}');
+      }
+    }
+    if (message.isEmpty) return;
+    final code = '${banner['code'] ?? ''}';
+    _engineBanners[id] = pane.SessionBanner(
+      id,
+      message,
+      isError: banner['level'] == 'error',
+      dismissible: banner['dismissible'] != false,
+      iconDismiss: true,
+      // Structured code only (the reference's rule): a model-config error is
+      // the user's cue to pick another model, so the banner gets that action.
+      // No readable-text matching - a wrapped error could contain the words.
+      modelConfig: code.toLowerCase().contains('model'),
+      modelActionLabel: code.toLowerCase().contains('model')
+          ? modelActionLabelFn?.call()
+          : null,
+    );
+    _refresh();
+  }
+
+  /// Rebuilds pane state from the last conversation state, or a light copy
+  /// when no conversation state has arrived yet.
+  void _refresh() {
+    final conv = _lastConv;
+    if (conv != null) {
+      update(conv);
+      return;
+    }
+    final s = _state.value;
+    _state.value = pane.SessionPaneState(
+        title: s.title,
+        rows: s.rows,
+        tasks: s.tasks,
+        capabilities: s.capabilities,
+        mode: s.mode,
+        banners: _engineBanners.values.toList(),
+        connecting: s.connecting,
+        subscriptionError: s.subscriptionError,
+        hasOlder: s.hasOlder,
+        modelLabel: s.modelLabel,
+        contextUsage: s.contextUsage,
+        permission: s.permission,
+        hookAdmission: s.hookAdmission,
+        question: s.question,
+        running: s.running,
+        goalObjective: s.goalObjective,
+        goalIteration: s.goalIteration,
+        queued: s.queued,
+        backgroundWorks: s.backgroundWorks);
+  }
+  final DateTime Function() _now;
+  final String sessionId;
+  final Future<void> Function() loadOlderFn;
+  final Future<void> Function() stopFn;
+
+  /// Sends a queue command (deleteQueueItem / sendQueuedNow / editQueueItem /
+  /// reorderQueueItem) with the current snapshot revision as CAS base. Null
+  /// when the transport is not the WS one.
+  final Future<void> Function(String type, String queueItemId, int? baseRevision,
+      {String? newText, String? beforeQueueItemId})? queueCommandFn;
+
+  /// Sends a workspace-hook command (requestWorkspaceHookReview). No CAS
+  /// baseRevision (not in commandsRequiringBaseRevision). Null when the
+  /// transport is not the WS one.
+  final Future<void> Function(String type, Map<String, dynamic> payload)?
+      hookCommandFn;
+
+  /// Sends switchCollaborationMode (CAS: baseRevision). Payload {mode: id}.
+  final Future<void> Function(String modeId, int? baseRevision)?
+      modeCommandFn;
+
+  /// v4 `cancelBackgroundWork {workId}`. Null when the transport is not WS.
+  final Future<void> Function(String workId)? cancelWorkFn;
+
+  @override
+  Future<void> cancelBackgroundWork(String workId) async {
+    final f = cancelWorkFn;
+    if (f == null) return;
+    try {
+      await f(workId);
+    } catch (e) {
+      // The server's ack is the truth; a rejected cancel changes nothing on
+      // screen and the next snapshot restores the row's real state.
+      debugPrint('[reev.session] cancelBackgroundWork $workId failed: $e');
+    }
+  }
+
+  /// Sends editUserQuery (CAS: baseRevision). Payload
+  /// {target: {rowId, entityId}, newText}. Null when not the WS transport.
+  final Future<void> Function(String rowId, String entityId, String newText,
+      int? baseRevision)? editUserQueryFn;
+
+  /// Sends retryTurn (CAS: baseRevision). Payload {target: {rowId, entityId}}.
+  /// Protocol capability only: the original product UI renders no retry row
+  /// action, so nothing calls this yet. Null when not the WS transport.
+  final Future<void> Function(String rowId, String entityId, int? baseRevision)?
+      retryTurnFn;
+
+  /// Sends forkAssistant (CAS: baseRevision). Payload {target: {rowId,
+  /// entityId}}; returns the ack result map (the original navigates to the
+  /// child session when result.type == 'forkAssistant'). Null when not the
+  /// WS transport.
+  final Future<Map<String, Object?>?> Function(
+      String rowId, String entityId, int? baseRevision)? forkAssistantFn;
+
+  /// Sends setAutoDrain (CAS: baseRevision). Payload {autoDrain}.
+  final Future<void> Function(bool autoDrain, int? baseRevision)?
+      setAutoDrainFn;
+
+  /// Quota banner (original ConversationQuotaBanner). The hub publishes an
+  /// optional snapshot key `quotaBanner` {kind, dismissKey?, dismissible?,
+  /// modelName?, mcpServerName?, remainingTokens?, remainingPercent?,
+  /// message?}; the host resolves l10n text (chatQuota* keys) and the action
+  /// label. No quota data is on the wire today, so the banner stays hidden.
+  final String? Function(Map<String, dynamic> banner)? quotaTextFn;
+  final String? Function(Map<String, dynamic> banner)? quotaActionLabelFn;
+  final void Function(Map<String, dynamic> banner)? quotaActionFn;
+
+  /// Resolves a localized label for an engine permission option (kind +
+  /// engine name); null falls back to the engine's raw label.
+  final String? Function(String kind, String engineName)? permOptionLabelFn;
+
+  /// Settings > General > "Show reasoning" (reference
+  /// isConversationReasoningRowVisible): when false, only each turn's FIRST
+  /// loose reasoning row renders. Reasoning inside a WorkedForRow is already
+  /// collapsed and unaffected.
+  final bool Function()? showReasoningFn;
+  final Set<String> _quotaDismissed = {};
+  Map<String, dynamic>? _quotaRaw;
+
+  pane.QuotaBannerInfo? _quotaInfo(Object? raw) {
+    if (raw is! Map || quotaTextFn == null) {
+      _quotaRaw = null;
+      return null;
+    }
+    final m = Map<String, dynamic>.from(raw);
+    final key = '${m['dismissKey'] ?? m['kind'] ?? ''}';
+    if (key.isEmpty || _quotaDismissed.contains(key)) {
+      _quotaRaw = null;
+      return null;
+    }
+    final text = quotaTextFn!(m);
+    if (text == null || text.isEmpty) {
+      _quotaRaw = null;
+      return null;
+    }
+    _quotaRaw = m;
+    return pane.QuotaBannerInfo(
+      message: text,
+      dismissKey: key,
+      actionLabel: quotaActionLabelFn?.call(m),
+      dismissible: m['dismissible'] != false,
+    );
+  }
+
+  @override
+  void dismissQuotaBanner() {
+    final m = _quotaRaw;
+    if (m == null) return;
+    _quotaDismissed.add('${m['dismissKey'] ?? m['kind'] ?? ''}');
+    _quotaRaw = null;
+    final last = _lastConv;
+    if (last != null) update(last);
+  }
+
+  @override
+  void quotaBannerAction() {
+    final m = _quotaRaw;
+    if (m != null) quotaActionFn?.call(m);
+  }
+
+  /// User ruling 7:34: no hook review gate by default; the v35 banner stays
+  /// dormant unless the host enables it.
+  final bool hookGateEnabled;
+  pane.ApprovalMode _mode = pane.ApprovalMode.normal;
+  int? _revision;
+
+  /// Original semantics: dismiss is renderer-local, keyed
+  /// `sessionId:bundleDigest`, never persisted. A new digest re-shows it.
+  final Set<String> _dismissedHookBundles = {};
+  pane.SessionHookAdmission? _hookAdmission;
+
+  pane.SessionHookAdmission? _mapHookAdmission(rs.ConversationSnapshot? snap) {
+    if (!hookGateEnabled) return null;
+    final a = snap?.rest['workspaceHookAdmission'];
+    if (a is! Map) return null;
+    final count = a['pendingCount'];
+    final digest = a['bundleDigest'];
+    if (count is! int || count <= 0 || digest is! String) return null;
+    if (_dismissedHookBundles.contains('$sessionId:$digest')) return null;
+    final wi = a['workspaceIdentity'];
+    return pane.SessionHookAdmission(
+        pendingCount: count,
+        bundleDigest: digest,
+        workspaceIdentity: wi is String ? wi : null);
+  }
+
+  /// Ledger entries for this session with no proof either way: sent, never
+  /// confirmed, and absent from the snapshot. Entries the snapshot proves are
+  /// settled here, using the same comparison the optimistic-command reconcile
+  /// uses (rs.commandConfirmation) rather than a second one.
+  int _reconcilePendingRecovery(rs.ConversationSnapshot? snap) {
+    final ledger = pendingLedger;
+    if (ledger == null) return 0;
+    final entries = ledger.forSession(sessionId);
+    if (entries.isEmpty) return 0;
+    if (snap != null) {
+      final (:acked, :inputIds) = rs.commandConfirmation(snap);
+      final unknown = <Map<String, dynamic>>[];
+      for (final e in entries) {
+        final id = '${e['commandId']}';
+        if (acked.contains(id) || inputIds.contains(id)) {
+          ledger.settle(id);
+        } else {
+          unknown.add(e);
+        }
+      }
+      _pendingRecovery = unknown.length;
+      return _pendingRecovery;
+    }
+    _pendingRecovery = entries.length;
+    return _pendingRecovery;
+  }
+
+  int _pendingRecovery = 0;
+
+  /// The user has seen the banner: forget these ids rather than nag forever.
+  Future<void> dismissPendingRecovery() async {
+    final ledger = pendingLedger;
+    if (ledger != null) {
+      for (final e in ledger.forSession(sessionId)) {
+        ledger.settle('${e['commandId']}');
+      }
+    }
+    _pendingRecovery = 0;
+    final s = _state.value;
+    _state.value = pane.SessionPaneState(
+        title: s.title,
+        rows: s.rows,
+        tasks: s.tasks,
+        capabilities: s.capabilities,
+        mode: s.mode,
+        banners: s.banners,
+        connecting: s.connecting,
+        subscriptionError: s.subscriptionError,
+        hookAdmission: s.hookAdmission,
+        pendingRecoveryCount: 0);
+  }
+
+  @override
+  Future<void> reviewWorkspaceHooks() async {
+    final a = _hookAdmission;
+    final f = hookCommandFn;
+    if (a == null || f == null) return;
+    await f('requestWorkspaceHookReview', {
+      'sessionId': sessionId,
+      'bundleDigest': a.bundleDigest,
+      if (a.workspaceIdentity != null) 'workspaceIdentity': a.workspaceIdentity,
+    });
+  }
+
+  @override
+  Future<void> dismissWorkspaceHooks() async {
+    final a = _hookAdmission;
+    if (a == null) return;
+    _dismissedHookBundles.add('$sessionId:${a.bundleDigest}');
+    _hookAdmission = null;
+    final s = _state.value;
+    _state.value = pane.SessionPaneState(
+        title: s.title,
+        rows: s.rows,
+        tasks: s.tasks,
+        capabilities: s.capabilities,
+        mode: s.mode,
+        banners: s.banners,
+        connecting: s.connecting,
+        subscriptionError: s.subscriptionError,
+        hasOlder: s.hasOlder,
+        modelLabel: s.modelLabel,
+        contextUsage: s.contextUsage,
+        permission: s.permission,
+        running: s.running,
+        goalObjective: s.goalObjective,
+        goalIteration: s.goalIteration,
+        queued: s.queued,
+        backgroundWorks: s.backgroundWorks);
+  }
+
+  /// Resolves a permission through ReevInteractionCommands. Null when the
+  /// transport is not the WS one (tests, fixtures).
+  final Future<void> Function(rs.PendingInteraction i, String optionId, String? freeText)? resolveFn;
+
+  /// Same answer, plus the workflow confirmation's adjusted settings
+  /// ({subagent_model, max_concurrency}) as `content`. Null = the workflow
+  /// settings block is not shown (hide-by-default when unwired).
+  final Future<void> Function(rs.PendingInteraction i, String optionId,
+      String? freeText, Map<String, dynamic> content)? resolveContentFn;
+
+  /// Workflow confirmation draft per prompt id: only set while the user's
+  /// settings differ from the request (null content = nothing changed).
+  final Map<String, Map<String, dynamic>> _wfContent = {};
+
+  /// Prompt ids whose picked subagent model is unavailable: allowOnce and
+  /// allowAlways stay disabled until another pick (deny/custom never gated).
+  final Set<String> _wfBlocked = {};
+
+  void _onWorkflowSettings(String id, pane.WorkflowAskSettingsContent? c) {
+    final json = c?.toJson();
+    if (json == null || json.isEmpty) {
+      _wfContent.remove(id);
+    } else {
+      _wfContent[id] = Map<String, dynamic>.from(json);
+    }
+  }
+
+  void _onWorkflowBlocked(String id, bool blocked) {
+    final changed = blocked ? _wfBlocked.add(id) : _wfBlocked.remove(id);
+    if (!changed) return;
+    // The block reports from its own build/update; republish after the frame.
+    scheduleMicrotask(() {
+      final c = _lastConv;
+      if (c != null) update(c);
+    });
+  }
+  /// Resolves a userInput through ReevInteractionCommands.resolveUserInput.
+  final Future<void> Function(rs.PendingInteraction i, String action,
+      {Map<String, dynamic>? content, String? optionId, String? freeText})? resolveUserInputFn;
+  final Map<String, rs.PendingInteraction> _interactions = {};
+
+  /// First pending userInput interaction (AskUserQuestion / elicitation).
+  /// Replaces the composer; never stored in a draft.
+  rs.PendingInteraction? userInput;
+
+  String _headerTitle = 'Reev';
+  String get headerTitle => _headerTitle;
+  set headerTitle(String v) {
+    if (v == _headerTitle) return;
+    _headerTitle = v;
+    final s = _state.value;
+    _state.value = pane.SessionPaneState(
+        title: v,
+        rows: s.rows,
+        tasks: s.tasks,
+        capabilities: s.capabilities,
+        mode: s.mode,
+        banners: s.banners,
+        connecting: s.connecting,
+        subscriptionError: s.subscriptionError,
+        hasOlder: s.hasOlder,
+        modelLabel: s.modelLabel,
+        contextUsage: s.contextUsage,
+        permission: s.permission,
+        hookAdmission: s.hookAdmission,
+        question: s.question,
+        running: s.running,
+        goalObjective: s.goalObjective,
+        goalIteration: s.goalIteration,
+        queued: s.queued,
+        backgroundWorks: s.backgroundWorks);
+  }
+  final _state = ValueNotifier<pane.SessionPaneState>(
+      const pane.SessionPaneState(connecting: true));
+  final Map<String, rs.Row> _raw = {};
+  List<String> _queueOrder = const [];
+
+  @override
+  ValueListenable<pane.SessionPaneState> get state => _state;
+
+  /// The original wire row behind a pane row id.
+  rs.Row? rawRow(String id) => _raw[id];
+
+  /// Called on every conversation state change.
+  rs.ConversationState? _lastConv;
+
+  void update(rs.ConversationState st) {
+    _lastConv = st;
+    _clearModelConfigOnModelChange();
+    final snap = st.snapshot;
+    _revision = snap?.revision ?? _revision;
+    _hookAdmission = _mapHookAdmission(snap);
+    // Engine `<system-reminder>` blocks are stripped here, once, before the
+    // rows are grouped and before they are kept as the raw wire rows the host
+    // row view renders from. Sanitizing only inside the pane left the host
+    // painting the block (device: a restored conversation showed it as a user
+    // bubble after a force-stop), and a row that was only a block has to go
+    // entirely rather than become an empty bubble.
+    final rows = _cleanReminderRows(
+            snap?.rows.window ?? const <rs.Row>[])
+        .toList();
+    final control = snap?.rest['control'];
+    final rawCanStop = control is Map && control['canStop'] == true;
+    final workStartMs = _firstActiveWorkStart(control);
+    final bootedAt = hubBootedAtFn?.call();
+    // A turn that started before this process's hub cannot still be running.
+    // The composer asks the same question (hub_boot.runIsStale) so both
+    // surfaces settle together.
+    final staleRun = runIsStale(
+        rawCanStop: rawCanStop, workStartMs: workStartMs, hubBootedAt: bootedAt);
+    if (staleRun) _settleStaleRun(rows);
+    _queueOrder = [
+      for (final q in snap?.queueItems ?? const <Map<String, dynamic>>[])
+        '${q['queueItemId']}'
+    ];
+    // Reference ConversationAssistantTextActions: a turn is one reply, so
+    // only the turn's TAIL assistant segment shows the action bar and its
+    // copy carries the turn's merged text. Grouped turns keep only the
+    // tail top-level anyway; multi-segment tool-less turns need the
+    // hideActions/copyText annotations (wire maps are copied, never
+    // mutated).
+    final annotated = _annotateTurnTails(rows);
+    _raw
+      ..clear()
+      ..addEntries(annotated.map((r) => MapEntry('${r['rowId']}', r)));
+    _pushUsage(snap);
+    _activeWorkStartMs = staleRun ? null : workStartMs;
+    final canStop = rawCanStop && !staleRun;
+    _state.value = pane.SessionPaneState(
+      title: _headerTitle,
+      connecting: st.status == rs.ConversationStatus.connecting && snap == null,
+      hasOlder: snap != null && snap.rows.totalCount > rows.length,
+      capabilities: pane.SessionCapabilities(
+        runtimeReady: st.status != rs.ConversationStatus.closed,
+        canStop: canStop,
+      ),
+      mode: _mode,
+      // The session's plan (snapshot `plan.items`). Nothing mapped it before,
+      // so both the header chip and the status panel's Progress section were
+      // permanently empty: the engine was sending the todo list and the app
+      // dropped it. Wire order is the authority (reference
+      // buildPlanModel keeps `plan.items` as-is).
+      tasks: _planTasks(snap),
+      rows: _applyReasoningVisibility(_lastTimelineRows = [
+        ..._groupedRows(rows, live: canStop),
+        // Live child sessions from the v4 subagent projection. The row id IS
+        // the engine's childSessionId, so the tap opens the session the
+        // engine mounted (never a host-side run id).
+        for (final a in _subagentRows(snap)) a,
+        // Queued (not yet sent) user messages render as cards after the
+        // timeline rows, like the original bottom-dock queue panel.
+        for (final q in snap?.queueItems ?? const <Map<String, dynamic>>[])
+          pane.QueuedInputRow('queue:${q['queueItemId']}',
+              text: '${q['text'] ?? ''}'),
+      ]),
+      // An approval prompt belongs to a live turn; with the run gone there is
+      // nobody to answer it, so it must not sit over a settled turn.
+      permission:
+          staleRun ? null : permissionPrompt(snap?.pendingInteractions ?? const []),
+      question: staleRun ? null : questionPrompt(),
+      hookAdmission: _hookAdmission,
+      pendingRecoveryCount: _reconcilePendingRecovery(snap),
+      // A failed subscription replaces the conversation (reference
+      // SessionSubscriptionErrorPanel). Only a real error text shows it; the
+      // connection bar owns the transient case.
+      subscriptionError:
+          st.status == rs.ConversationStatus.error && st.lastError != null
+              ? st.lastError
+              : null,
+      // Original queue panel: paused banner only while items wait.
+      queuePaused: (snap?.rest['queue'] is Map &&
+              (snap!.rest['queue'] as Map)['autoDrain'] == false) &&
+          (snap.queueItems.isNotEmpty),
+      // Engine payload banners (session.updated), merged on every rebuild.
+      banners: _engineBanners.values.toList(),
+      quotaBanner: _quotaInfo(snap?.rest['quotaBanner']),
+      running: canStop,
+      goalObjective: _goalObjective(snap),
+      goalIteration: _goalIteration(snap),
+      queued: snap?.queueItems.length ?? 0,
+      backgroundWorks: _backgroundWorkItems(snap),
+    );
+  }
+
+  /// Titles seen while a child was running, so its row keeps the same label
+  /// after it ends (the projection only carries titles for live children).
+  final Map<String, String> _childTitles = {};
+
+  /// Child sessions as timeline rows, one per childSessionId: live ones
+  /// first, then the ones that have ended, so a finished child stays
+  /// reachable (reference: the agent summary row persists after the run).
+  List<pane.SubagentRow> _subagentRows(rs.ConversationSnapshot? snap) {
+    if (snap == null) return const [];
+    final out = <pane.SubagentRow>[];
+    final running = <String>{};
+    for (final a in snap.runningSubagents) {
+      final id = '${a['childSessionId'] ?? ''}';
+      if (id.isEmpty || !running.add(id)) continue;
+      final title = '${a['title'] ?? a['subagentType'] ?? ''}';
+      final label = title.isEmpty ? id : title;
+      _childTitles[id] = label;
+      out.add(pane.SubagentRow(id, title: label));
+    }
+    // Ended children: ids the engine has mounted that are not running now.
+    // Capped so a long session cannot bury the conversation in stale rows.
+    final ended = snap.subagentChildSessionIds
+        .where((id) => !running.contains(id))
+        .toList()
+        .reversed
+        .take(6);
+    for (final id in ended) {
+      // A child whose title was never observed would render as an engine id,
+      // which no user should ever see. Suppressed until the projection carries
+      // titles for ended children (BE ask filed with Main, delta 185); when it
+      // lands this branch is dead code and the row returns with its real title.
+      final title = _childTitles[id];
+      if (title == null) continue;
+      out.add(pane.SubagentRow(id, title: title, ended: true));
+    }
+    return out;
+  }
+
+  /// `snapshot.goal.objective` (v4 GoalState). Empty/absent hides the line.
+  static String? _goalObjective(rs.ConversationSnapshot? snap) {
+    final g = snap?.rest['goal'];
+    if (g is! Map) return null;
+    final o = g['objective'];
+    if (o is! String || o.trim().isEmpty) return null;
+    return o.trim();
+  }
+
+  static int? _goalIteration(rs.ConversationSnapshot? snap) {
+    final g = snap?.rest['goal'];
+    if (g is! Map) return null;
+    final i = g['iteration'];
+    return i is int ? i : null;
+  }
+
+  /// Running background works for the status panel, joined to
+  /// `workflowRuns.runs` by workId ≡ runId (v4 protocol: the workflow work's
+  /// workId *is* the run's runId). Rows follow the projection's order and keep
+  /// its active statuses (pending counts as active: the run started, the first
+  /// node has not dispatched). A running work with no run row (a CLI old
+  /// enough not to send `workflowRuns`) still shows, appended after the joined
+  /// rows; a work that is neither joined nor running is not shown at all.
+  /// Read-only: no cancel, no open target.
+  static List<pane.BackgroundWorkItem> _backgroundWorkItems(
+      rs.ConversationSnapshot? snap) {
+    if (snap == null) return const [];
+    final worksById = <String, Map<String, dynamic>>{
+      for (final w in snap.backgroundWorks)
+        if (w['workId'] != null) '${w['workId']}': w
+    };
+    final out = <pane.BackgroundWorkItem>[];
+    final joined = <String>{};
+    final runs = snap.workflowRuns?['runs'];
+    if (runs is List) {
+      for (final r in runs) {
+        if (r is! Map) continue;
+        final status = '${r['status'] ?? ''}';
+        if (status != 'running' && status != 'pending') continue;
+        final runId = '${r['runId'] ?? ''}';
+        if (runId.isEmpty) continue;
+        final w = worksById[runId];
+        if (w != null) joined.add(runId);
+        final title = _workTitle(w) ?? _workTitle(r) ?? runId;
+          out.add(pane.BackgroundWorkItem(runId, title,
+            kind: w?['kind'] is String ? w!['kind'] as String : 'workflow',
+            settled: r['nodesSettled'] is int ? r['nodesSettled'] as int : null,
+            total: r['nodesTotal'] is int ? r['nodesTotal'] as int : null,
+            // Cancellable only while the WORK is running and the wire did not
+            // say otherwise. A pending or completed run is not cancellable.
+            cancellable: w != null &&
+                '${w['status'] ?? ''}' == 'running' &&
+                w['cancellable'] != false));
+      }
+    }
+    for (final w in snap.backgroundWorks) {
+      final id = '${w['workId'] ?? ''}';
+      if (id.isEmpty || joined.contains(id)) continue;
+      if ('${w['status'] ?? ''}' != 'running') continue;
+      out.add(pane.BackgroundWorkItem(id, _workTitle(w) ?? id,
+          kind: w['kind'] is String ? w['kind'] as String : null,
+          cancellable: w['cancellable'] != false));
+    }
+    return out;
+  }
+
+  static String? _workTitle(Map? m) {
+    final t = m?['title'];
+    if (t is! String || t.trim().isEmpty) return null;
+    return t.trim();
+  }
+
+  /// First pending `permission` interaction as the pane's dock prompt.
+  /// userInput interactions are mapped by [questionPrompt]; workspaceHookReview
+  /// interactions are not mapped yet.
+  pane.PermissionPrompt? permissionPrompt(List<Map<String, dynamic>> pending) {
+    _interactions.clear();
+    userInput = null;
+    pane.PermissionPrompt? first;
+    for (final i in pending.parseInteractions()) {
+      if (i.kind == rs.InteractionKind.userInput) userInput ??= i;
+      if (i.kind != rs.InteractionKind.permission) continue;
+      _interactions[i.interactionId] = i;
+      if (first != null) continue;
+      String labelFor(String kind, String name) =>
+          permOptionLabelFn?.call(kind, name) ?? name;
+      final wfRequest = resolveContentFn != null &&
+              i.detail is Map &&
+              isWorkflowPermissionToolName(i.toolName)
+          ? i
+          : null;
+      final wfBlocked = wfRequest != null && _wfBlocked.contains(i.interactionId);
+      final opts = <pane.PermissionOption>[
+        for (final o in i.permissionOptions)
+          pane.PermissionOption(o.optionId, labelFor(o.kind, o.label),
+              kind: o.kind,
+              freeText: o.kind == 'custom' && i.allowsFreeText,
+              enabled: !(wfBlocked &&
+                  (o.kind == 'allowOnce' || o.kind == 'allowAlways'))),
+      ];
+      final full = i.fullAccessOption;
+      if (full != null && !opts.any((o) => o.id == full.optionId)) {
+        opts.add(pane.PermissionOption(
+            full.optionId, labelFor(full.kind, full.label),
+            kind: full.kind));
+      }
+      if (opts.isEmpty) continue;
+      final d = i.detail;
+      // Engine reason is "title: detail"; summary/detail win when present.
+      final reason = i.reason ?? '';
+      final cut = reason.indexOf(': ');
+      final reasonTitle = cut > 0 ? reason.substring(0, cut) : reason;
+      final reasonDetail = cut > 0 ? reason.substring(cut + 2) : null;
+      first = pane.PermissionPrompt(i.interactionId,
+          subject: i.summary ??
+              (reasonTitle.isNotEmpty ? reasonTitle : null) ??
+              i.toolName ??
+              '',
+          detail: dockDetail(d is String ? d : reasonDetail),
+          header: wfRequest == null
+              ? null
+              : WorkflowPermissionHeader(
+                  key: ValueKey('wf-perm-${i.interactionId}'),
+                  sessionId: sessionId,
+                  request: pane.WorkflowPermissionRequest(
+                    requestId: i.interactionId,
+                    input: d,
+                    kind: i.toolName,
+                    title: reasonTitle.isNotEmpty ? reasonTitle : i.summary,
+                    // Raw display payload (create_workflow etc.); the pane
+                    // parses and validates it, the shell knows no schema.
+                    displayPayload: i.payload['display'] is Map
+                        ? (i.payload['display'] as Map).cast<String, dynamic>()
+                        : null,
+                  ),
+                  onSettingsChange: (c) => _onWorkflowSettings(i.interactionId, c),
+                  onSettingsBlockedChange: (b) =>
+                      _onWorkflowBlocked(i.interactionId, b),
+                ),
+          risk: switch (i.riskLevel) {
+            'high' => pane.PermissionRisk.high,
+            'low' => pane.PermissionRisk.low,
+            _ => pane.PermissionRisk.medium,
+          },
+          options: opts);
+    }
+    return first;
+  }
+
+  /// First pending userInput interaction (AskUserQuestion / elicitation) as
+  /// the pane's question dock.
+  pane.QuestionPrompt? questionPrompt() {
+    final i = userInput;
+    if (i == null) return null;
+    _interactions[i.interactionId] = i;
+    final qs = i.questions;
+    if (qs.isEmpty) {
+      // Plain elicitation: one free-text item.
+      return pane.QuestionPrompt(i.interactionId, items: [
+        pane.QuestionItem('q0', i.prompt ?? '', options: const []),
+      ]);
+    }
+    return pane.QuestionPrompt(i.interactionId, items: [
+      for (var n = 0; n < qs.length; n++)
+        pane.QuestionItem('q$n', qs[n].question,
+            header: qs[n].header.isEmpty ? null : qs[n].header,
+            multiSelect: qs[n].multiSelect,
+            options: [
+              for (final o in qs[n].options)
+                pane.QuestionOption(o.value, o.label, description: o.description),
+            ]),
+    ]);
+  }
+
+  // Per-turn work-group timing (client-side; the wire carries no turn
+  // timestamps). _turnStartMs records when a turn's group first appears;
+  // _turnFrozenSec freezes the elapsed seconds once the turn stops running.
+  final Map<String, int> _turnStartMs = {};
+  final Map<String, int> _turnFrozenSec = {};
+
+  /// o125 (optional): control.activeWorks[0].startedAt in epoch ms, or null.
+  int? _activeWorkStartMs;
+  /// `snapshot.usage.contextWindow` -> the composer ring. Wire shape per the
+  /// reference (`V4ComposerToolbar.tsx:1129-1138`: `usage.contextWindow` with
+  /// `usedTokens` / `maxTokens`, plus optional `cache` and `breakdown`, which
+  /// this ring does not draw). Anything else is left alone rather than guessed
+  /// into a number: an empty ring beats a wrong one.
+  void _pushUsage(rs.ConversationSnapshot? snap) {
+    final fn = usageFn;
+    if (fn == null) return;
+    final u = snap?.rest['usage'];
+    if (u is! Map) return;
+    final w = u['contextWindow'];
+    if (w is! Map) return;
+    final used = w['usedTokens'], size = w['maxTokens'];
+    if (used is! num || size is! num || size <= 0) return;
+    fn(used.toInt(), size.toInt());
+  }
+
+  /// `snapshot.plan.items` -> pane tasks: `{id, content, status}` with
+  /// status `pending` | `inProgress` | `completed`.
+  static List<pane.TaskItem> _planTasks(rs.ConversationSnapshot? snap) {
+    final plan = snap?.rest['plan'];
+    if (plan is! Map) return const [];
+    final items = plan['items'];
+    if (items is! List) return const [];
+    final out = <pane.TaskItem>[];
+    for (var i = 0; i < items.length; i++) {
+      final it = items[i];
+      if (it is! Map) continue;
+      final title = '${it['content'] ?? it['title'] ?? ''}'.trim();
+      if (title.isEmpty) continue;
+      final status = switch ('${it['status']}') {
+        'completed' => pane.TaskStatus.done,
+        'inProgress' || 'in_progress' => pane.TaskStatus.inProgress,
+        _ => pane.TaskStatus.pending,
+      };
+      out.add(pane.TaskItem('${it['id'] ?? 'plan-$i'}', title, status));
+    }
+    return out;
+  }
+
+  /// Settle rows left running by a turn that died with the process: the pane
+  /// already renders `cancelled` as "interrupted", so the wire statuses are
+  /// rewritten rather than the rows dropped. Rows are copied, never mutated
+  /// (the raw wire map is shared with the host row view).
+  static void _settleStaleRun(List<rs.Row> rows) {
+    for (var i = 0; i < rows.length; i++) {
+      final r = rows[i];
+      final status = '${r['status'] ?? ''}';
+      if (status != 'running' && status != 'pending') continue;
+      rows[i] = Map<String, dynamic>.from(r)..['status'] = 'cancelled';
+    }
+  }
+
+  static int? _firstActiveWorkStart(Object? control) {
+    if (control is! Map) return null;
+    final w = control['activeWorks'];
+    if (w is! List || w.isEmpty || w.first is! Map) return null;
+    final v = (w.first as Map)['startedAt'];
+    return v is num ? v.toInt() : null;
+  }
+
+  static const _workKinds = {'toolCall', 'reasoning', 'assistantText'};
+
+  /// Copies wire rows so that in any turn with more than one assistantText
+  /// segment, every non-tail segment carries hideActions: true and the tail
+  /// carries copyText = the turn's merged assistant text.
+  static List<rs.Row> _annotateTurnTails(List<rs.Row> rows) {
+    final byTurn = <String, List<int>>{};
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i]['kind'] != 'assistantText') continue;
+      byTurn.putIfAbsent('${rows[i]['turnId']}', () => []).add(i);
+    }
+    if (byTurn.values.every((l) => l.length < 2)) return rows;
+    final out = List<rs.Row>.of(rows);
+    for (final idxs in byTurn.values) {
+      if (idxs.length < 2) continue;
+      final merged =
+          idxs.map((i) => '${rows[i]['text'] ?? ''}').where((s) => s.isNotEmpty).join('\n\n');
+      for (var k = 0; k < idxs.length; k++) {
+        final i = idxs[k];
+        out[i] = k == idxs.length - 1
+            ? {...rows[i], 'copyText': merged}
+            : {...rows[i], 'hideActions': true};
+      }
+    }
+    return out;
+  }
+
+  bool _hasToolLater(List<rs.Row> rows, int i) {
+    final turn = '${rows[i]['turnId']}';
+    for (var j = i + 1; j < rows.length; j++) {
+      if ('${rows[j]['turnId']}' != turn) return false;
+      final k = rows[j]['kind'];
+      if (k == 'toolCall') return true;
+      if (k == 'userInput' || k == 'turnHeader') return false;
+    }
+    return false;
+  }
+
+  int _turnSeconds(String turn, bool running) {
+    final nowMs = _now().millisecondsSinceEpoch;
+    final start = _turnStartMs.putIfAbsent(turn, () => nowMs);
+    if (running) return ((nowMs - start) / 1000).floor();
+    return _turnFrozenSec.putIfAbsent(
+        turn, () => ((nowMs - start) / 1000).floor());
+  }
+
+  /// Original behavior (user ruling 8:44/8:46): ONE work group per reply. The
+  /// assistant's intro text, reasoning and tool rows of a turn collapse into a
+  /// single WorkedForRow; the turn's final assistant text stays outside as
+  /// the answer. Turns with no tool calls are never grouped.
+  /// Grouped + queued rows of the last snapshot, BEFORE the reasoning
+  /// visibility filter, so refreshView() can re-apply on a setting toggle.
+  List<pane.ConversationRow>? _lastTimelineRows;
+
+  /// With "show reasoning" off, NO loose reasoning rows render. The user
+  /// wants only the reply summary / final answer (device finding: the
+  /// reference's first-per-turn rule still left a collapsed thinking row
+  /// between every step, one per turn).
+  ///
+  /// Default OFF: a controller without the settings wiring hides reasoning
+  /// too (device finding on 894ebcf: فكّر rows rendered because the CI-kept
+  /// session_screen lost the showReasoningFn hunk and `?? true` let every
+  /// loose reasoning row through). Reasoning absorbed into a WorkedForRow
+  /// is stripped from its items as well: the pane renders non-tool items
+  /// below the collapsed group, so leaving them re-shows the same rows.
+  List<pane.ConversationRow> _applyReasoningVisibility(
+      List<pane.ConversationRow> rows) {
+    if (showReasoningFn?.call() ?? false) return rows;
+    return [
+      for (final r in rows)
+        if (r is pane.WorkedForRow)
+          pane.WorkedForRow(r.id,
+              seconds: r.seconds,
+              running: r.running,
+              // The live duration anchor: dropping it here left the status
+              // panel's Working indicator with nothing to tick from, so the
+              // timer froze at the snapshot's own seconds.
+              startedAt: r.startedAt,
+              items: [
+                for (final i in r.items)
+                  if (i is! pane.ReasoningRow) i
+              ])
+        else if (r is! pane.ReasoningRow)
+          r
+    ];
+  }
+
+  /// Re-applies view-only row transforms after a display setting toggles,
+  /// without waiting for the next snapshot event.
+  void refreshView() {
+    final g = _lastTimelineRows;
+    if (g == null) return;
+    final s = _state.value;
+    _state.value = pane.SessionPaneState(
+      connection: s.connection,
+      apiRetry: s.apiRetry,
+      title: s.title,
+      rows: _applyReasoningVisibility(g),
+      tasks: s.tasks,
+      capabilities: s.capabilities,
+      mode: s.mode,
+      banners: s.banners,
+      connecting: s.connecting,
+      subscriptionError: s.subscriptionError,
+      hasOlder: s.hasOlder,
+      modelLabel: s.modelLabel,
+      contextUsage: s.contextUsage,
+      permission: s.permission,
+      hookAdmission: s.hookAdmission,
+      question: s.question,
+      queuePaused: s.queuePaused,
+      quotaBanner: s.quotaBanner,
+      running: s.running,
+      goalObjective: s.goalObjective,
+      goalIteration: s.goalIteration,
+      queued: s.queued,
+      backgroundWorks: s.backgroundWorks,
+    );
+  }
+
+  /// [live] is the session's own `control.canStop`: the turn is still the
+  /// live one. A group's own `running` flag alone is NOT a turn boundary - it
+  /// drops to false between two tool rounds (a tool finishes before the next
+  /// assistant delta arrives), and every consumer of it (the group's collapse
+  /// state, the Working indicator, the live duration) must not flap with it.
+  List<pane.ConversationRow> _groupedRows(List<rs.Row> rows,
+      {bool live = false}) {
+    final out = <pane.ConversationRow>[];
+    var i = 0;
+    while (i < rows.length) {
+      final r = rows[i];
+      final kind = r['kind'];
+      // The old app's work group opens with the turn's first Thought row,
+      // so a reasoning row that precedes tool calls starts the group too.
+      final startsGroup = kind == 'toolCall' ||
+          ((kind == 'assistantText' || kind == 'reasoning') &&
+              _hasToolLater(rows, i));
+      if (!startsGroup) {
+        // The old app draws no "turn . ." boundary line; the header row is
+        // only a hairline marker, so it is not emitted.
+        if (kind == 'turnHeader') {
+          i++;
+          continue;
+        }
+        out.add(skeleton(r));
+        i++;
+        continue;
+      }
+      final turn = '${r['turnId']}';
+      final items = <pane.ConversationRow>[];
+      var running = false;
+      var j = i;
+      for (; j < rows.length; j++) {
+        final rj = rows[j];
+        if ('${rj['turnId']}' != turn) break;
+        final k = rj['kind'];
+        if (k == 'userInput' || k == 'turnHeader') break;
+        if (k == 'assistantText') {
+          final lastOfTurn =
+              j + 1 >= rows.length || '${rows[j + 1]['turnId']}' != turn;
+          if (lastOfTurn && rj['state'] != 'streaming') {
+            break; // the final answer stays outside the group
+          }
+        }
+        if (!_workKinds.contains(k)) break;
+        items.add(skeleton(rj));
+        if (k == 'toolCall' &&
+            (rj['status'] == 'running' || rj['status'] == 'pending')) {
+          running = true;
+        }
+        if (rj['state'] == 'streaming') running = true;
+      }
+      // The newest group is the live turn while the session can still be
+      // stopped, even in the gap where no tool is running and no row is
+      // streaming. Without this the group (and every tool card inside it)
+      // folds between tool rounds and re-opens on the next delta.
+      if (!running && live && j >= rows.length) running = true;
+      // A running turn takes its start from the server's activeWorks entry
+      // when present (also what the frozen duration is measured from).
+      final aw = _activeWorkStartMs;
+      if (running && aw != null) _turnStartMs[turn] = aw;
+      out.add(pane.WorkedForRow('worked:$turn',
+          seconds: _turnSeconds(turn, running),
+          running: running,
+          startedAt: running && aw != null
+              ? DateTime.fromMillisecondsSinceEpoch(aw)
+              : null,
+          items: items));
+      i = j;
+    }
+    return out;
+  }
+
+  /// Wire rows with engine `<system-reminder>` blocks removed from their text,
+  /// and a row that was ONLY a block dropped.
+  ///
+  /// The pane sanitizes its own row list, but the host row view is built from
+  /// these raw wire rows (session_screen._row -> ReevConversationRowView), so
+  /// sanitizing only at the pane left the host painting the block - which is
+  /// what a restored conversation showed after a force-stop: the stored user
+  /// row came back with the reminder still in its text.
+  static Iterable<rs.Row> _cleanReminderRows(Iterable<rs.Row> rows) sync* {
+    for (final r in rows) {
+      final kind = '${r['kind']}';
+      if (kind != 'userInput' && kind != 'assistantText') {
+        yield r;
+        continue;
+      }
+      final text = '${r['text'] ?? ''}';
+      final clean = pane.stripSystemReminders(text);
+      if (clean == text) {
+        yield r;
+        continue;
+      }
+      if (clean.isEmpty) continue;
+      yield {...r, 'text': clean};
+    }
+  }
+
+  static pane.ConversationRow skeleton(rs.Row r) {
+    final id = '${r['rowId']}';
+    final text = '${r['text'] ?? ''}';
+    switch (r['kind']) {
+      case 'turnHeader':
+        return pane.TurnHeaderRow(id, turnIndex: 0);
+      case 'userInput':
+        return pane.UserInputRow(id,
+            text: text,
+            origin: (r['origin'] as String?) ?? 'realUser');
+      case 'assistantText':
+        return pane.AssistantTextRow(id,
+            markdown: text, streaming: r['state'] == 'streaming');
+      case 'reasoning':
+        return pane.ReasoningRow(id,
+            text: text,
+            // o125 (optional): absent today -> "a few seconds".
+            durationMs: (r['durationMs'] as num?)?.toInt(),
+            streaming: r['state'] == 'streaming',
+            createdAt: (r['createdAt'] as num?) == null
+                ? null
+                : DateTime.fromMillisecondsSinceEpoch(
+                    (r['createdAt'] as num).toInt()));
+      case 'toolCall':
+        final input = r['input'];
+        return pane.ToolCallRow(id,
+            toolName: '${r['toolName'] ?? r['name'] ?? ''}',
+            running: r['status'] == 'running' || r['status'] == 'pending',
+            // Failed or awaiting the user: the group must not hide it.
+            needsAction: _toolNeedsAction(r),
+            payload: {
+              // tool-cards builders parse inputText as (partial) JSON.
+              if (input != null) 'input': jsonEncode(input),
+              if (r['output'] != null) 'output': '${r['output']}',
+              if (r['error'] != null) 'error': '${r['error']}',
+              if (r['outputPreview'] != null) 'preview': '${r['outputPreview']}',
+              // o125 (optional): server sub-label, startedAt/endedAt.
+              if (r['subLabel'] is String) 'subLabel': r['subLabel'],
+              if (r['startedAt'] is num) 'startedAt': r['startedAt'],
+              if (r['endedAt'] is num) 'endedAt': r['endedAt'],
+            });
+      default:
+        return pane.UnknownRow(id, '${r['kind']}');
+    }
+  }
+
+  /// A tool call the user has to act on: it errored, or it is parked waiting
+  /// for approval. Reads the server's own status/error fields only.
+  static bool _toolNeedsAction(rs.Row r) {
+    final status = r['status'];
+    if (status == 'error' ||
+        status == 'failed' ||
+        status == 'awaitingApproval' ||
+        status == 'awaiting_approval') {
+      return true;
+    }
+    return r['error'] != null;
+  }
+
+  // The pane's own composer is replaced by reev_composer, so these are only
+  // reached by pane-internal actions.
+  @override
+  Future<void> sendText(String text, List<pane.ComposerChip> chips) async {}
+  @override
+  Future<void> stop() => stopFn();
+  /// Original wire ids (GLM set): normal maps to the server's 'default'.
+  static String modeId(pane.ApprovalMode m) => accessModeId(m);
+
+  @override
+  Future<void> setMode(pane.ApprovalMode mode) async {
+    // Optimistic: the snapshot's config confirms asynchronously.
+    _mode = mode;
+    final s = _state.value;
+    _state.value = pane.SessionPaneState(
+        title: s.title,
+        rows: s.rows,
+        tasks: s.tasks,
+        capabilities: s.capabilities,
+        mode: mode,
+        banners: s.banners,
+        connecting: s.connecting,
+        subscriptionError: s.subscriptionError,
+        hasOlder: s.hasOlder,
+        modelLabel: s.modelLabel,
+        contextUsage: s.contextUsage,
+        permission: s.permission,
+        hookAdmission: s.hookAdmission,
+        question: s.question,
+        running: s.running,
+        goalObjective: s.goalObjective,
+        goalIteration: s.goalIteration,
+        queued: s.queued,
+        backgroundWorks: s.backgroundWorks);
+    final f = modeCommandFn;
+    if (f == null) return;
+    await f(modeId(mode), _revision);
+  }
+  @override
+  Future<void> loadOlder() => loadOlderFn();
+  @override
+  Future<void> answerPermission(String promptId, String optionId, {String? text}) async {
+    final f = resolveFn;
+    final i = _interactions[promptId];
+    if (f == null || i == null) return;
+    final freeText = (text != null && text.isNotEmpty) ? text : null;
+    // Settings ride only on a changed workflow allow; everything else is the
+    // bare answer with no content key.
+    final isAllow = i.permissionOptions.any((o) =>
+        o.optionId == optionId &&
+        (o.kind == 'allowOnce' || o.kind == 'allowAlways'));
+    final content = isAllow ? _wfContent[promptId] : null;
+    final withContent = resolveContentFn;
+    _wfContent.remove(promptId);
+    _wfBlocked.remove(promptId);
+    if (content != null && withContent != null) {
+      await withContent(i, optionId, freeText, content);
+      return;
+    }
+    await f(i, optionId, freeText);
+  }
+
+  @override
+  Future<void> answerQuestion(String promptId, List<pane.QuestionAnswer> answers) async {
+    final f = resolveUserInputFn;
+    final i = _interactions[promptId];
+    if (f == null || i == null) return;
+    if (answers.isEmpty) {
+      await f(i, 'decline');
+      return;
+    }
+    // AskUserQuestion content shape: {answers: {question: answer}}. Keyed by
+    // question text (the wire format has no question ids); a typed Other
+    // answer wins over the selected options.
+    final qs = i.questions;
+    final content = <String, dynamic>{
+      'answers': {
+        for (var n = 0; n < answers.length; n++)
+          (n < qs.length ? qs[n].question : answers[n].itemId):
+              (answers[n].otherText != null && answers[n].otherText!.isNotEmpty)
+                  ? answers[n].otherText
+                  : answers[n].selected.join(', '),
+      },
+    };
+    await f(i, 'accept', content: content);
+  }
+
+  // Queued-message card: cancel removes the item, send-now consumes it.
+  @override
+  Future<void> cancelQueued(String rowId) =>
+      _queueCommand('deleteQueueItem', rowId);
+  @override
+  Future<void> sendQueued(String rowId) => _queueCommand('sendQueuedNow', rowId);
+
+  /// Queue-panel inline edit: sends the trimmed new text when it changed.
+  @override
+  Future<void> editQueued(String rowId, String newText) =>
+      _queueCommand('editQueueItem', rowId, newText: newText);
+
+  /// Drag-reorder on mobile: up = before the item above; down = after the
+  /// next item (i.e. before the one two below, or the end of the queue).
+  @override
+  Future<void> moveQueued(String rowId, int direction) async {
+    if (!rowId.startsWith('queue:')) return;
+    final id = rowId.substring('queue:'.length);
+    final i = _queueOrder.indexOf(id);
+    if (i < 0) return;
+    if (direction < 0) {
+      if (i == 0) return;
+      await _queueCommand('reorderQueueItem', rowId,
+          beforeQueueItemId: _queueOrder[i - 1]);
+    } else {
+      if (i >= _queueOrder.length - 1) return;
+      await _queueCommand('reorderQueueItem', rowId,
+          beforeQueueItemId:
+              i + 2 < _queueOrder.length ? _queueOrder[i + 2] : null);
+    }
+  }
+
+  /// User-row edit: CAS editUserQuery with the trimmed replacement text.
+  /// No-op on empty text, unknown row, or a missing entityId.
+  Future<void> editUser(String rowId, String newText) async {
+    final f = editUserQueryFn;
+    final text = newText.trim();
+    if (f == null || text.isEmpty) return;
+    final entityId = '${_raw[rowId]?['entityId'] ?? ''}';
+    if (entityId.isEmpty) return;
+    await f(rowId, entityId, text, _revision);
+  }
+
+  /// forkAssistant from a completed assistant row (reference: the action
+  /// bar's fork entry). Returns the child session id to navigate to, or
+  /// null when the command is unavailable or the ack carries no fork
+  /// result.
+  Future<String?> forkAssistant(String rowId) async {
+    final f = forkAssistantFn;
+    if (f == null) return null;
+    final entityId = '${_raw[rowId]?['entityId'] ?? ''}';
+    if (entityId.isEmpty) return null;
+    final result = await f(rowId, entityId, _revision);
+    if (result == null || '${result['type']}' != 'forkAssistant') return null;
+    final sid = '${result['sessionId'] ?? ''}';
+    return sid.isEmpty ? null : sid;
+  }
+
+  /// Queue paused-banner Resume action: setAutoDrain(true). No-op without
+  /// the WS transport.
+  @override
+  Future<void> resumeQueue() async {
+    final f = setAutoDrainFn;
+    if (f == null) return;
+    await f(true, _revision);
+  }
+
+  /// Protocol-capable retryTurn. Not surfaced in the UI (the original
+  /// renders no retry entry) but kept command-ready.
+  Future<void> retryTurn(String rowId) async {
+    final f = retryTurnFn;
+    if (f == null) return;
+    final entityId = '${_raw[rowId]?['entityId'] ?? ''}';
+    if (entityId.isEmpty) return;
+    await f(rowId, entityId, _revision);
+  }
+
+  Future<void> _queueCommand(String type, String rowId,
+      {String? newText, String? beforeQueueItemId}) async {
+    final f = queueCommandFn;
+    if (f == null || !rowId.startsWith('queue:')) return;
+    await f(type, rowId.substring('queue:'.length), _revision,
+        newText: newText, beforeQueueItemId: beforeQueueItemId);
+  }
+  @override
+  Future<void> retrySend(String rowId) => retryTurn(rowId);
+
+  @override
+  Future<void> retry() async {
+    // Error-banner retry: retry the most recent failed turn if one is known.
+    final f = retryTurnFn;
+    if (f == null) return;
+    String? rowId;
+    String? entityId;
+    _raw.forEach((k, v) {
+      if (v['error'] != null) {
+        rowId = k;
+        entityId = '${v['entityId'] ?? ''}';
+      }
+    });
+    if (rowId == null || entityId == null || entityId!.isEmpty) return;
+    await f(rowId!, entityId!, _revision);
+  }
+
+  /// Manual reconnect: re-opens the socket on demand (ensureConnected) and
+  /// resubscribes with recovery from the current seq, or a fresh snapshot
+  /// when none landed. Backs the offline banner's Reconnect action.
+  final Future<void> Function()? reconnectFn;
+
+  @override
+  Future<void> reconnect() => reconnectFn?.call() ?? Future.value();
+
+  /// Host seam for the model-config banner's action: opens the model picker
+  /// sheet for this session (the same surface the composer's model chip
+  /// opens). Null in tests and on hosts without a picker.
+  final VoidCallback? modelPickerFn;
+
+  @override
+  void openModelPicker() => modelPickerFn?.call();
+
+  /// Wording for that action from the host's l10n (the chat's own
+  /// "Choose model" label). Null falls back to the pane's short string.
+  final String? Function()? modelActionLabelFn;
+
+  /// Localized banner text for a reasoning-level rejection, by code
+  /// (`reasoning-level-missing` | `reasoning-level-not-supported`).
+  final String? Function(String code)? reasoningLevelTextFn;
+
+  @override
+  Future<List<pane.ComposerChip>> pickAttachments() async =>
+      const []; // TODO(hub): route through the composer AttachImageButton gateway.
+
+  @override
+  Future<void> retryAttachment(String chipId) async {}
+
+  @override
+  void dismissBanner(String id) {
+    if (_engineBanners.remove(id) != null) _refresh();
+  }
+
+  void dispose() {
+    unawaited(_evSub?.cancel());
+    _state.dispose();
+  }
+}

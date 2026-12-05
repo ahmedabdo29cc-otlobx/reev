@@ -1,0 +1,469 @@
+import 'dart:async';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:reev_composer/reev_composer.dart';
+import 'package:reev_state/reev_state.dart';
+
+import 'fakes.dart';
+
+const ws = WorkspaceKey('/w');
+const scope = ComposerScope('ns', 'host', 'p');
+
+class Env {
+  Env({String? session = 's1', ConversationSnapshot? snap, List<Override> extra = const []})
+      : key = ComposerKey(ws, scope, session) {
+    c = ProviderContainer(overrides: [
+      conversationTransportProvider.overrideWithValue(t),
+      composerPortProvider.overrideWithValue(port),
+      clockProvider.overrideWithValue(clock),
+      ...extra,
+    ]);
+    c.listen(composerFlowProvider(key), (_, _) {});
+    if (session != null) {
+      c.listen(conversationProvider(session), (_, _) {});
+    }
+    this.snap = snap ?? snapshotWith();
+  }
+  final clock = FakeClock();
+  final t = FakeTransport();
+  final port = FakePort();
+  late final ProviderContainer c;
+  final ComposerKey key;
+  late final ConversationSnapshot snap;
+  ComposerFlow get flow => c.read(composerFlowProvider(key).notifier);
+  ComposerDraft get draft => c.read(composerDraftProvider(scope));
+  ComposerDraftNotifier get draftN => c.read(composerDraftProvider(scope).notifier);
+  Future<void> live() async {
+    await pump();
+    await pump();
+    t.onFrame!('sub1', ConversationFrame.snapshot(snap, toSeq: 1));
+    await pump();
+    clock.flushFrames();
+    await pump();
+  }
+
+  List<OptimisticCommand> get overlay {
+    clock.flushFrames();
+    return c.read(conversationProvider(key.sessionId!)).optimisticCommands;
+  }
+}
+
+void main() {
+  test('settled run: the composer reads idle, not a running turn', () async {
+    // A turn that died with the previous process leaves control.canStop true.
+    // The pane settles it; the composer must settle with it, or it keeps the
+    // Stop button and the follow-up queue hint (device render, d230b).
+    final live = Env(snap: snapshotWith(canStop: true, mode: 'enqueue'));
+    await live.live();
+    expect(live.flow.showStop, isTrue, reason: 'control for the settled case');
+
+    final settled = Env(
+      snap: snapshotWith(canStop: true, mode: 'enqueue'),
+      extra: [runSettledProvider.overrideWith((ref) => (_) => true)],
+    );
+    await settled.live();
+    expect(settled.flow.session.canStop, isFalse);
+    expect(settled.flow.showStop, isFalse);
+    expect(settled.flow.session.routingMode, 'startNow');
+    settled.draftN.setText('next question');
+    expect(settled.flow.canSend, isTrue);
+  });
+
+  test('send keeps the draft visible until the ACK, then clears; marks pending', () async {
+    final e = Env();
+    await e.live();
+    e.draftN.setText('hello');
+    final gate = e.port.gate = Completer<SendResult>();
+    final f = e.flow.submit();
+    await pump();
+    expect(e.draft.text, 'hello'); // old app: text stays while sending
+    expect(e.overlay.single.type, 'sendText');
+    expect(e.c.read(composerFlowProvider(e.key)).submitting, isTrue);
+    expect(e.flow.canSend, isFalse); // no double submit
+    gate.complete(const SendResult(SendOutcome.accepted));
+    expect(await f, SubmitResult.sent);
+    expect(e.draft.text, '');
+    expect(e.port.sent.single.text, 'hello');
+    expect(e.port.sent.single.commandId, 'cmd-1');
+    expect(e.c.read(composerFlowProvider(e.key)).submitting, isFalse);
+  });
+
+  test('clientAction from the ACK is surfaced and cleared (delta-39)', () async {
+    final e = Env();
+    await e.live();
+    e.draftN.setText('/review');
+    e.port.result = const SendResult(SendOutcome.accepted,
+        clientAction: {'type': 'openReview', 'sessionId': 's1'});
+    expect(await e.flow.submit(), SubmitResult.sent);
+    final st = e.c.read(composerFlowProvider(e.key));
+    expect(st.clientAction, {'type': 'openReview', 'sessionId': 's1'});
+    expect(st.submitting, isFalse);
+    e.flow.clearClientAction();
+    expect(e.c.read(composerFlowProvider(e.key)).clientAction, isNull);
+  });
+
+  test('blocked restores the draft and settles the overlay', () async {
+    final e = Env();
+    await e.live();
+    e.draftN.setText('keep me');
+    e.port.result = const SendResult(SendOutcome.blocked);
+    expect(await e.flow.submit(), SubmitResult.failed);
+    expect(e.draft.text, 'keep me');
+    expect(e.overlay, isEmpty);
+    expect(e.c.read(composerFlowProvider(e.key)).error, 'blocked');
+  });
+
+  test('restore never overwrites text typed while the send was in flight', () async {
+    final e = Env();
+    await e.live();
+    e.draftN.setText('first');
+    final gate = e.port.gate = Completer<SendResult>();
+    final f = e.flow.submit();
+    await pump();
+    e.draftN.setText('second');
+    gate.complete(const SendResult(SendOutcome.blocked));
+    await f;
+    expect(e.draft.text, 'second');
+  });
+
+  test('transport failure restores text, settles overlay, never replays', () async {
+    final e = Env();
+    await e.live();
+    e.draftN.setText('lost ack');
+    e.port.sendError = StateError('socket');
+    expect(await e.flow.submit(), SubmitResult.failed);
+    expect(e.port.sent.length, 1);
+    expect(e.draft.text, 'lost ack');
+    expect(e.overlay, isEmpty);
+    expect(e.c.read(composerFlowProvider(e.key)).error, 'transport');
+  });
+
+  group('send failure classes', () {
+    const notConnected = TransportError(
+        TransportErrorKind.runtimeRecycled, 'fault.websocket.connectionClosed: not connected');
+    setUp(() => ComposerFlow.retryDelays = const [Duration(milliseconds: 10)]);
+    tearDown(() => ComposerFlow.retryDelays = const [Duration(seconds: 2), Duration(seconds: 4), Duration(seconds: 8)]);
+
+    test('classifier', () {
+      expect(classifySendError(notConnected).kind, 'connection');
+      expect(classifySendError(notConnected).notSent, isTrue);
+      final mid = classifySendError(const TransportError(TransportErrorKind.runtimeRecycled, 'fault.websocket.connectionClosed'));
+      expect(mid.kind, 'connection');
+      expect(mid.notSent, isFalse);
+      final cf = classifySendError(const TransportError(TransportErrorKind.runtimeRecycled, 'fault.websocket.connectionClosed: connect failed: refused'));
+      expect(cf.notSent, isTrue);
+      expect(classifySendError(ArgumentError('createSession needs workspaceId')).kind, 'noWorkspace');
+      expect(classifySendError(StateError('x' * 200)).detail.length, lessThanOrEqualTo(80));
+    });
+
+    test('not connected: keeps the draft, shows connection, re-sends once back', () async {
+      final e = Env();
+      await e.live();
+      e.draftN.setText('hello');
+      e.port.sendError = notConnected;
+      expect(await e.flow.submit(), SubmitResult.failed);
+      expect(e.draft.text, 'hello');
+      expect(e.c.read(composerFlowProvider(e.key)).error, 'connection');
+      e.port.sendError = null; // connection is back
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await pump();
+      expect(e.port.sent.length, 2);
+      expect(e.port.sent.last.text, 'hello');
+      expect(e.draft.text, '');
+      expect(e.c.read(composerFlowProvider(e.key)).error, isNull);
+    });
+
+    test('retry is bounded: still down after the last delay shows the generic line + reason', () async {
+      final e = Env();
+      await e.live();
+      e.draftN.setText('hello');
+      e.port.sendError = notConnected;
+      await e.flow.submit();
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      await pump();
+      expect(e.port.sent.length, 2); // original + one retry, then stop
+      final st = e.c.read(composerFlowProvider(e.key));
+      expect(st.error, 'transport');
+      expect(st.errorDetail, contains('not connected'));
+      expect(e.draft.text, 'hello');
+    });
+
+    test('editing the draft cancels the auto re-send', () async {
+      final e = Env();
+      await e.live();
+      e.draftN.setText('hello');
+      e.port.sendError = notConnected;
+      await e.flow.submit();
+      e.draftN.setText('hello world');
+      e.port.sendError = null;
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(e.port.sent.length, 1);
+      expect(e.draft.text, 'hello world');
+    });
+
+    test('a failure that may have reached the server is never auto re-sent', () async {
+      final e = Env();
+      await e.live();
+      e.draftN.setText('hello');
+      e.port.sendError = const TransportError(TransportErrorKind.runtimeRecycled, 'fault.websocket.connectionClosed');
+      await e.flow.submit();
+      e.port.sendError = null;
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(e.port.sent.length, 1);
+      expect(e.c.read(composerFlowProvider(e.key)).error, 'connection');
+      expect(e.draft.text, 'hello');
+    });
+
+    test('missing workspace', () async {
+      final e = Env();
+      await e.live();
+      e.draftN.setText('hello');
+      e.port.sendError = ArgumentError('createSession needs workspaceId');
+      await e.flow.submit();
+      expect(e.c.read(composerFlowProvider(e.key)).error, 'noWorkspace');
+    });
+
+    test('other errors keep the raw reason (truncated) for the line', () async {
+      final e = Env();
+      await e.live();
+      e.draftN.setText('hello');
+      e.port.sendError = StateError('socket exploded');
+      await e.flow.submit();
+      final st = e.c.read(composerFlowProvider(e.key));
+      expect(st.error, 'transport');
+      expect(st.errorDetail, contains('socket exploded'));
+    });
+  });
+
+  test('accepted input arms the projection watchdog (overlay kept until projected)', () async {
+    final e = Env();
+    await e.live();
+    e.draftN.setText('hi');
+    await e.flow.submit();
+    expect(e.overlay.map((o) => o.commandId), ['cmd-1']);
+    // Projection arrives with the real user row: overlay settles.
+    final s = ConversationSnapshot(seq: 2, rest: {
+      'control': {'canStop': true},
+      'inputRouting': {'mode': 'enqueue'},
+    }, rows: const RowsWindow(window: [
+      {'rowId': 1, 'kind': 'userInput', 'origin': 'realUser', 'sourceCommandId': 'cmd-1', 'turnId': 't'}
+    ], totalCount: 1, firstRowId: 1));
+    e.t.onFrame!('sub1', ConversationFrame.snapshot(s, toSeq: 2));
+    await pump();
+    e.clock.flushFrames();
+    await pump();
+    expect(e.overlay, isEmpty);
+  });
+
+  test('canSend gates: empty, reject routing, busy upload, draft-mode', () async {
+    final e = Env(snap: snapshotWith(mode: 'reject'));
+    await e.live();
+    expect(e.flow.canSend, isFalse); // empty
+    e.draftN.setText('x');
+    expect(e.flow.canSend, isFalse); // reject
+    final d = Env(session: null);
+    d.draftN.setText('first message');
+    expect(d.flow.canSend, isTrue); // draft task needs no snapshot
+    final n = Env();
+    await n.live();
+    n.draftN.setText('x');
+    expect(n.flow.canSend, isTrue);
+    await n.flow.addAttachment('a1', 'ok.png');
+    expect(n.flow.canSend, isTrue);
+    await n.flow.addAttachment('a2', 'bad.zip');
+    expect(n.flow.canSend, isFalse); // failed upload blocks send
+    n.flow.removeAttachment('a2');
+    expect(n.flow.canSend, isTrue);
+  });
+
+  test('prewarmed session with no snapshot yet can still send (delta-43)', () async {
+    // Prewarm keys the home composer with a real session id BEFORE any
+    // snapshot arrives; the routing gate must treat it as draft-mode or the
+    // first send silently no-ops (merged-40 emulator bug).
+    final e = Env(snap: null);
+    e.draftN.setText('first message');
+    expect(e.flow.canSend, isTrue);
+    await e.flow.submit();
+    expect(e.port.sent.single.text, 'first message');
+    expect(e.port.sent.single.sessionId, 's1');
+  });
+
+  test('attachment refs are sent and the strip is cleared on accept', () async {
+    final e = Env();
+    await e.live();
+    await e.flow.addAttachment('a1', 'ok.png');
+    expect(e.flow.hasDraftToSubmit, isTrue); // attachment alone is submittable
+    await e.flow.submit();
+    expect(e.port.sent.single.attachmentRefs, ['ref-a1']);
+    expect(e.c.read(attachmentUploadsProvider(scope)), isEmpty);
+  });
+
+  test('draft task: attachments wait for the session, then upload when it exists; send blocked meanwhile', () async {
+    final d = Env(session: null);
+    d.draftN.setText('first message');
+    await d.flow.addAttachment('a1', 'ok.png');
+    expect(d.c.read(attachmentUploadsProvider(scope)).single.status, UploadStatus.queued);
+    expect(d.flow.canSend, isFalse); // waiting for session
+    // Session now exists (draft prewarm): the composer is rebuilt with its id.
+    final k2 = ComposerKey(ws, scope, 's2');
+    d.c.listen(composerFlowProvider(k2), (_, _) {});
+    d.c.listen(conversationProvider('s2'), (_, _) {});
+    await pump();
+    await pump();
+    final u = d.c.read(attachmentUploadsProvider(scope)).single;
+    expect((u.status, u.ref), (UploadStatus.done, 'ref-a1'));
+  });
+
+  test('stop shows only when canStop and nothing to submit; calls port', () async {
+    final e = Env(snap: snapshotWith(canStop: true, mode: 'enqueue'));
+    await e.live();
+    expect(e.flow.showStop, isTrue);
+    await e.flow.stop();
+    expect(e.port.stops, ['s1']);
+    e.draftN.setText('queue this');
+    expect(e.flow.showStop, isFalse);
+    await e.flow.stop();
+    expect(e.port.stops.length, 1);
+    final idle = Env();
+    await idle.live();
+    expect(idle.flow.showStop, isFalse);
+  });
+
+  test('held queue (choice): asks first, then sends with the chosen disposition', () async {
+    final e = Env(snap: snapshotWith(mode: 'choice', queue: ['q1', 'q2']));
+    await e.live();
+    e.draftN.setText('go');
+    expect(await e.flow.submit(), SubmitResult.needsConfirmation);
+    expect(e.port.sent, isEmpty);
+    expect(e.draft.text, 'go');
+    expect(e.c.read(composerFlowProvider(e.key)).held!.queueItemIds, ['q1', 'q2']);
+    expect(await e.flow.confirmHeld(HeldDisposition.keepQueueAndSend), SubmitResult.sent);
+    final r = e.port.sent.single;
+    expect(r.heldDisposition, HeldDisposition.keepQueueAndSend);
+    expect(r.expectedHeldQueueItemIds, ['q1', 'q2']);
+    expect(e.c.read(composerFlowProvider(e.key)).held, isNull);
+  });
+
+  test('server confirmationRequired restores draft and opens the confirmation', () async {
+    final e = Env();
+    await e.live();
+    e.draftN.setText('maybe');
+    e.port.result = const SendResult(SendOutcome.confirmationRequired);
+    expect(await e.flow.submit(), SubmitResult.needsConfirmation);
+    expect(e.draft.text, 'maybe');
+    expect(e.c.read(composerFlowProvider(e.key)).held, isNotNull);
+    e.flow.dismissHeld();
+    expect(e.c.read(composerFlowProvider(e.key)).held, isNull);
+  });
+
+  test('model selection survives in the draft and the draft survives restart', () async {
+    final e = Env();
+    e.draftN.selectModel(_catalog, _catalog.models[1]);
+    e.draftN.flush();
+    final s = resolveSelection(_catalog, e.draft.modelSelection)!;
+    expect((s.providerId, s.modelId), ('a', 'm2'));
+    e.draftN.setText('persist me');
+    e.draftN.flush();
+    final kv = e.c.read(kvStoreProvider);
+    final c2 = ProviderContainer(overrides: [kvStoreProvider.overrideWithValue(kv)]);
+    expect(c2.read(composerDraftProvider(scope)).text, 'persist me');
+    expect(c2.read(composerDraftProvider(scope)).modelSelection!['modelId'], 'm2');
+  });
+
+  /// A session whose saved model is levelled: `available` carries the levels,
+  /// `thoughtLevel.current` the level the user saved, when there is one.
+  ConversationSnapshot levelled({String? thought}) => ConversationSnapshot(
+        seq: 1,
+        rest: {
+          'control': {'canStop': false},
+          'inputRouting': {'mode': 'startNow'},
+          'settings': {
+            'model': {
+              'current': {
+                'ref': {'providerId': 'zai', 'modelId': 'glm'},
+              },
+              'available': [
+                {
+                  'ref': {'providerId': 'zai', 'modelId': 'glm'},
+                  'label': 'GLM-4.6',
+                  'reasoning': {
+                    'levels': [
+                      {'value': 'low', 'label': 'Low'},
+                      {'value': 'high', 'label': 'High'},
+                    ],
+                  },
+                },
+              ],
+            },
+            if (thought != null) 'thoughtLevel': {'current': thought},
+          },
+        },
+      );
+
+  test('already-selected levelled model sends with the resolved level, no explicit pick',
+      () async {
+    // Device 707e384: the send carried no level at all because the composer
+    // read the raw draft, which only holds a selection after an explicit pick.
+    final e = Env(snap: levelled(thought: 'high'));
+    await e.live();
+    e.draftN.setText('hello');
+    final r = await e.flow.submit();
+    expect(r, isNot(SubmitResult.notSent));
+    final sel = e.port.sent.single.modelSelection!;
+    expect(sel['providerId'], 'zai');
+    expect(sel['modelId'], 'glm');
+    expect(sel['options'], {'reasoningLevel': 'high'});
+  });
+
+  test('already-selected levelled model with no saved level refuses the send', () async {
+    final e = Env(snap: levelled());
+    await e.live();
+    e.draftN.setText('hello');
+    final r = await e.flow.submit();
+    expect(r, SubmitResult.notSent);
+    expect(e.flow.state.error, 'noThought');
+    expect(e.port.sent, isEmpty);
+  });
+
+  suggestionTests();
+}
+
+const _catalog = ModelCatalog([
+  ProviderOption('a', 'A'),
+  ProviderOption('b', 'B'),
+], [
+  ModelOption('a', 'm1', 'M1', thoughtLevels: ['Off', 'Low', 'High']),
+  ModelOption('a', 'm2', 'M2', thoughtLevels: ['Off', 'High']),
+  ModelOption('b', 'm3', 'M3'),
+]);
+
+
+// ---- suggestions / catalog ----
+void suggestionTests() {  draftPromotionTests();
+}
+
+void draftPromotionTests() {
+  group('draft promotion (emulator a4238f1)', () {
+    test('accepted send with a promoted session id aliases draft -> real', () async {
+      final e = Env(session: 'draft-cmd-1');
+      await e.live();
+      e.draftN.setText('hello');
+      e.port.result = const SendResult(SendOutcome.accepted, sessionId: 'real-9');
+      expect(await e.flow.submit(), SubmitResult.sent);
+      final aliases = e.c.read(sessionIdAliasesProvider);
+      expect(aliases, {'draft-cmd-1': 'real-9'});
+      expect(resolveSessionId(aliases, 'draft-cmd-1'), 'real-9');
+      expect(e.c.read(composerFlowProvider(e.key)).createdSessionId, 'real-9');
+    });
+
+    test('same id or no id in the ACK records no alias', () async {
+      final e = Env(session: 's1');
+      await e.live();
+      e.draftN.setText('hello');
+      e.port.result = const SendResult(SendOutcome.accepted, sessionId: 's1');
+      expect(await e.flow.submit(), SubmitResult.sent);
+      expect(e.c.read(sessionIdAliasesProvider), isEmpty);
+      expect(e.c.read(composerFlowProvider(e.key)).createdSessionId, 's1');
+    });
+  });
+}

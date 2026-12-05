@@ -1,0 +1,382 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+/// Shared todo list a tool can edit (the engine persists and announces changes).
+pub type TodoHandle = Arc<std::sync::Mutex<Vec<Value>>>;
+
+/// Cooperative cancel flag shared by model streaming and tool execution.
+pub type Cancel = Arc<AtomicBool>;
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn new_id(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{prefix}_{:x}{:04x}{:x}", t, n & 0xffff, std::process::id())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Part {
+    Text { text: String },
+    Reasoning { text: String },
+    ToolCall { id: String, name: String, input: Value },
+    ToolResult { id: String, name: String, output: String, is_error: bool },
+    /// Images a tool returned next to its text result (same message, after the `ToolResult` with the same id). Validated and
+    /// sniffed by the engine; the model sees them as image blocks BEFORE the text. Microcompact empties them with the result.
+    ToolMedia { id: String, images: Vec<ToolImage> },
+}
+
+/// One validated tool image: raw standard-alphabet base64 (never a data URL) and the media type sniffed from the bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolImage {
+    pub media_type: String,
+    pub base64: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Role {
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    pub id: String,
+    pub role: Role,
+    pub parts: Vec<Part>,
+    pub ts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    /// `compactSummary` for compaction boundary messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// On a compaction summary: id of the first retained message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_from: Option<String>,
+}
+
+impl Message {
+    pub fn user(text: &str, turn_id: Option<String>) -> Self {
+        Self { id: new_id("msg"), role: Role::User, parts: vec![Part::Text { text: text.into() }], ts: now_ms(), turn_id, kind: None, keep_from: None }
+    }
+    pub fn text(&self) -> String {
+        self.parts
+            .iter()
+            .filter_map(|p| if let Part::Text { text } = p { Some(text.as_str()) } else { None })
+            .collect::<Vec<_>>()
+            .join("")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub input: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+    #[serde(default)]
+    pub cache_creation: u64,
+}
+
+impl Usage {
+    pub fn add(&mut self, o: &Usage) {
+        self.input_tokens += o.input_tokens;
+        self.output_tokens += o.output_tokens;
+        self.cache_read_tokens += o.cache_read_tokens;
+        self.reasoning_tokens += o.reasoning_tokens;
+        self.cache_creation += o.cache_creation;
+    }
+}
+
+/// Session mode: the protocol's `ZCodeSessionMode` names.
+/// plan = read-only; yolo = never ask; edit/auto = auto-allow file edits; build/guarded/twop = ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Plan,
+    Build,
+    Edit,
+    Yolo,
+    Guarded,
+    Auto,
+    Twop,
+}
+
+impl Mode {
+    pub fn parse(s: &str) -> Option<Mode> {
+        Some(match s {
+            "plan" => Mode::Plan,
+            "build" | "default" => Mode::Build,
+            "edit" | "acceptEdits" => Mode::Edit,
+            "yolo" | "bypassPermissions" | "bypass" | "fullAccess" => Mode::Yolo,
+            "guarded" => Mode::Guarded,
+            "auto" => Mode::Auto,
+            "twop" => Mode::Twop,
+            _ => return None,
+        })
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Plan => "plan",
+            Mode::Build => "build",
+            Mode::Edit => "edit",
+            Mode::Yolo => "yolo",
+            Mode::Guarded => "guarded",
+            Mode::Auto => "auto",
+            Mode::Twop => "twop",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Status {
+    Idle,
+    Running,
+    WaitingPermission,
+    Closed,
+}
+
+/// Mirrors `TurnPhase` of core/agent/turn-state.ts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TurnPhase {
+    Idle,
+    ProcessingInput,
+    AwaitingModelResponse,
+    Streaming,
+    SchedulingTools,
+    ExecutingTools,
+    AwaitingPermission,
+    AggregatingResults,
+    Completing,
+    Error,
+}
+
+impl TurnPhase {
+    pub fn can_transition_to(self, next: TurnPhase) -> bool {
+        use TurnPhase::*;
+        let ok: &[TurnPhase] = match self {
+            Idle => &[ProcessingInput],
+            ProcessingInput => &[AwaitingModelResponse, Completing, Error],
+            AwaitingModelResponse => &[Streaming, Completing, Error],
+            Streaming => &[SchedulingTools, AggregatingResults, Completing, Error],
+            SchedulingTools => &[ExecutingTools, AwaitingPermission, Completing, Error],
+            ExecutingTools => &[AggregatingResults, AwaitingPermission, Completing, Error],
+            AggregatingResults => &[AwaitingModelResponse, SchedulingTools, Completing, Error],
+            AwaitingPermission => &[ExecutingTools, SchedulingTools, Completing, Error],
+            Completing => &[Idle],
+            Error => &[Idle],
+        };
+        ok.contains(&next)
+    }
+}
+
+/// What a session is, as the tools layer sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionKind {
+    #[default]
+    Main,
+    /// A child session of the `Agent` tool.
+    Subagent,
+    /// A dynamic-workflow actor.
+    WorkflowActor,
+}
+impl SessionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SessionKind::Main => "main",
+            SessionKind::Subagent => "subagent",
+            SessionKind::WorkflowActor => "workflow_actor",
+        }
+    }
+    /// The reference's `runtimeScope`: actors run in the subagent scope.
+    pub fn runtime_scope(&self) -> &'static str {
+        match self {
+            SessionKind::Main => "main",
+            SessionKind::Subagent | SessionKind::WorkflowActor => "subagent",
+        }
+    }
+}
+
+/// Tools only a workflow actor session may see (omitted from the model's specs elsewhere) and call (the tools layer
+/// re-gates on `ToolContext::session_kind` and fails closed).
+pub const ACTOR_ONLY_TOOLS: [&str; 2] = ["submit_result", "escalate"];
+/// 2P mode (spec §34) database tools: surfaced only when the session mode is `twop` (the
+/// reference does not register them otherwise; our registry is shared, so the engine filters
+/// the surface per session mode). The handlers re-check mode + profile at call time.
+pub const TWOP_DB_TOOLS: [&str; 8] = ["DbQuery", "DbSchema", "DbSearch", "DbProfile", "DbRules", "DbLookup", "DbRelation", "DbStatus"];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMeta {
+    pub session_id: String,
+    pub title: String,
+    pub cwd: String,
+    pub model: Option<String>,
+    /// Verbatim protocol `modelSelection` ({providerId, modelId, options}).
+    #[serde(default)]
+    pub model_selection: Option<Value>,
+    /// Verbatim protocol workspace ref ({workspacePath, workspaceKey, ...}).
+    #[serde(default)]
+    pub workspace: Option<Value>,
+    pub thought_level: Option<String>,
+    pub mode: Mode,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub message_count: usize,
+    pub turn_count: u64,
+    pub usage: Usage,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    /// A dynamic-workflow actor session (created by `Engine::create_actor_session`): the only kind that sees and may call
+    /// `submit_result` / `escalate`.
+    #[serde(default)]
+    pub workflow_actor: bool,
+    /// Appended to this session's system prompt (a workflow persona's `system`). Fixed at creation so the cached prefix
+    /// never moves.
+    #[serde(default)]
+    pub system_suffix: Option<String>,
+    /// Replaces the CONFIGURED base system prompt for this session only (the host's own prompt, not the project
+    /// instructions block: those still append, and `system_suffix` still follows). Fixed at creation so the cached
+    /// prefix never moves. None = the configured prompt stands.
+    #[serde(default)]
+    pub system_override: Option<String>,
+    #[serde(default)]
+    pub title_is_auto: bool,
+    /// Sidebar pin / archive flags (persisted with the meta).
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub todos: Vec<Value>,
+    /// CLI `planEnabled`: read-only planning overlay, independent of the access mode.
+    #[serde(default)]
+    pub plan_enabled: bool,
+    /// background shell tasks (`ZCodeBackgroundTaskInfo`); running ones become `lost` after a restart
+    #[serde(default)]
+    pub background_tasks: Vec<Value>,
+    /// "queue" holds follow-ups until the turn ends; "" / "guide" injects them into the running turn.
+    #[serde(default)]
+    pub followup_mode: String,
+    /// true = queued messages are not started automatically (held queue).
+    #[serde(default)]
+    pub auto_drain_off: bool,
+    /// `ZCodeSessionGoal` (strict protocol shape) or null.
+    #[serde(default)]
+    pub goal: Option<Value>,
+    #[serde(default)]
+    pub goal_iterations: u32,
+    /// assistant message id -> "like" | "dislike"
+    #[serde(default)]
+    pub feedback: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub discarded_contexts: Vec<String>,
+    /// user message id -> highspeed metrics reported by the client (setHighspeedMetrics)
+    #[serde(default)]
+    pub highspeed_metrics: std::collections::BTreeMap<String, Value>,
+    /// user message id -> editUserQuery intent metadata (attachment refs, quotes, highspeed card)
+    #[serde(default)]
+    pub intents: std::collections::BTreeMap<String, Value>,
+    /// Model change waiting for the next response boundary (persisted: survives restarts and disconnects).
+    #[serde(default)]
+    pub pending_switch: Option<PendingSwitch>,
+    /// Bumped on every accepted switch request; lets a reconnecting client detect missed changes.
+    #[serde(default)]
+    pub switch_seq: u64,
+    /// Recent client switch ids already handled (idempotent resend after a drop).
+    #[serde(default)]
+    pub applied_switch_client_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingSwitch {
+    pub switch_id: String,
+    pub model: Option<String>,
+    pub model_selection: Option<Value>,
+    pub queued_at: u64,
+    pub client_id: Option<String>,
+    /// "user" or "parent" (propagated from the parent session)
+    pub origin: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    pub seq: u64,
+    pub ts: u64,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub data: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[error("rpc error {code}: {message}")]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+    pub data: Option<Value>,
+}
+
+impl RpcError {
+    pub const METHOD_NOT_FOUND: i64 = -32601;
+    pub const INVALID_PARAMS: i64 = -32602;
+    pub const INTERNAL: i64 = -32603;
+    pub const NOT_FOUND: i64 = -32004;
+    pub const BUSY: i64 = -32005;
+    /// CAS mismatch on expectedRevision (original: server-types.ts assertExpectedRevision).
+    pub const REVISION_CONFLICT: i64 = -32009;
+    pub fn new(code: i64, m: impl Into<String>) -> Self {
+        Self { code, message: m.into(), data: None }
+    }
+    pub fn invalid(m: impl Into<String>) -> Self {
+        Self::new(Self::INVALID_PARAMS, m)
+    }
+}
+
+impl SessionMeta {
+    pub fn kind(&self) -> SessionKind {
+        if self.workflow_actor {
+            SessionKind::WorkflowActor
+        } else if self.parent_session_id.is_some() {
+            SessionKind::Subagent
+        } else {
+            SessionKind::Main
+        }
+    }
+}

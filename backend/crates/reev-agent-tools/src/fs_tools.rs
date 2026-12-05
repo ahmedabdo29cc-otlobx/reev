@@ -1,0 +1,1023 @@
+//! Read / Write / Edit / MultiEdit. Atomic writes, read-before-edit + stale-file protection,
+//! CRLF preservation, diff results via `reev_context::diff_edit_result`, read dedupe via `ReadCache`.
+use crate::{bool_arg, hash64, num_arg, str_arg, Tool, ToolCtx, ToolError, ToolKind, ToolOutput, ToolResult};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub const READ_MAX_FILE_SIZE_BYTES: u64 = 256 * 1024;
+pub const READ_DEFAULT_MAX_LINES: usize = 2000;
+pub const MAX_LINE_CHARS: usize = 2000;
+pub const IMAGE_MAX_BYTES: u64 = 3_750_000;
+
+const BINARY_EXT: &[&str] = &[
+    "7z", "a", "bin", "bz2", "class", "dll", "dmg", "dylib", "exe", "gz", "jar", "o", "pyc", "rar", "so", "tar", "tgz", "wasm", "zip",
+];
+const IMAGE_EXT: &[(&str, &str)] =
+    &[("png", "image/png"), ("jpg", "image/jpeg"), ("jpeg", "image/jpeg"), ("gif", "image/gif"), ("webp", "image/webp")];
+
+pub fn tools() -> Vec<Arc<dyn Tool>> {
+    vec![Arc::new(Read), Arc::new(Write), Arc::new(Edit), Arc::new(MultiEdit)]
+}
+
+fn path_of(ctx: &ToolCtx, input: &Value) -> Option<PathBuf> {
+    input.get("file_path").and_then(Value::as_str).map(|p| ctx.resolve(p))
+}
+
+pub(crate) fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.reev-tmp-{}", std::process::id()));
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all().ok();
+    }
+    if let Ok(meta) = fs::metadata(path) {
+        fs::set_permissions(&tmp, meta.permissions()).ok();
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        fs::remove_file(&tmp).ok();
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn read_utf8(path: &Path) -> Result<String, ToolError> {
+    let bytes = fs::read(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => ToolError::NotFound(format!("File does not exist: {}", path.display())),
+        _ => ToolError::Io(format!("{}: {e}", path.display())),
+    })?;
+    String::from_utf8(bytes).map_err(|_| ToolError::InvalidInput(format!("{} is not valid UTF-8 text", path.display())))
+}
+
+/// Write/Edit/MultiEdit read the whole existing file into memory (freshness hash, matchers,
+/// diff). An uncapped read of a huge file can OOM the app on device, so editing an existing
+/// file is capped; creating a new file is unaffected.
+pub const EDIT_MAX_FILE_SIZE_BYTES: u64 = 10 * 1024 * 1024;
+
+fn read_utf8_for_edit(path: &Path) -> Result<String, ToolError> {
+    let meta = fs::metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => ToolError::NotFound(format!("File does not exist: {}", path.display())),
+        _ => ToolError::Io(format!("{}: {e}", path.display())),
+    })?;
+    if meta.len() > EDIT_MAX_FILE_SIZE_BYTES {
+        return Err(ToolError::InvalidInput(format!(
+            "File is {} bytes (max {EDIT_MAX_FILE_SIZE_BYTES} for Write/Edit over an existing file). Grep to locate the section, Read the range, and rewrite it with a targeted command.",
+            meta.len()
+        )));
+    }
+    read_utf8(path)
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn truncate_chars(s: &str, n: usize) -> String {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => format!("{}… [line truncated]", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------- Read
+pub struct Read;
+impl Tool for Read {
+    fn name(&self) -> &str {
+        "Read"
+    }
+    fn description(&self) -> String {
+        "Reads a file from the local filesystem. file_path should be absolute. By default reads up to 2000 lines from the start; use offset (1-based line) and limit for large files. Results use `cat -n` format (line number, tab, text). Supports images (returned as base64 metadata). A repeated read of an unchanged range returns a short 'unchanged' stub.".into()
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{
+            "file_path":{"type":"string","description":"The absolute path to the file to read"},
+            "offset":{"type":"integer","minimum":0,"description":"The line number to start reading from. Only provide if the file is too large to read at once"},
+            "limit":{"type":"integer","minimum":1,"description":"The number of lines to read. Only provide if the file is too large to read at once."}
+        },"required":["file_path"],"additionalProperties":false})
+    }
+    fn kind(&self) -> ToolKind {
+        ToolKind::Read
+    }
+    fn paths(&self, ctx: &ToolCtx, input: &Value) -> Vec<PathBuf> {
+        path_of(ctx, input).into_iter().collect()
+    }
+    fn call(&self, ctx: &ToolCtx, input: Value) -> ToolResult {
+        let fp = str_arg(&input, "file_path")?;
+        let path = ctx.resolve(fp);
+        let offset = num_arg(&input, "offset").unwrap_or(0).max(0) as usize;
+        let limit = num_arg(&input, "limit").map(|l| l.max(1) as usize);
+        let s = path.to_string_lossy().to_string();
+        let meta = fs::metadata(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => ToolError::NotFound(format!("File does not exist: {s}")),
+            _ => ToolError::Io(format!("{s}: {e}")),
+        })?;
+        if meta.is_dir() {
+            return Err(ToolError::InvalidInput(format!("{s} is a directory, not a file. Use LS or Glob.")));
+        }
+        if s.starts_with("/dev/") {
+            return Err(ToolError::InvalidInput("device files cannot be read".into()));
+        }
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if let Some((_, mime)) = IMAGE_EXT.iter().find(|(e, _)| *e == ext) {
+            if meta.len() > IMAGE_MAX_BYTES {
+                return Err(ToolError::InvalidInput(format!("image too large ({} bytes, max {IMAGE_MAX_BYTES})", meta.len())));
+            }
+            let bytes = fs::read(&path)?;
+            return Ok(ToolOutput::ok(format!("[image {s}: {mime}, {} bytes]", bytes.len()))
+                .with_meta(json!({"type":"image","mime":mime,"base64":base64(&bytes),"filePath":s})));
+        }
+        if BINARY_EXT.contains(&ext.as_str()) {
+            return Err(ToolError::InvalidInput(format!("cannot read binary .{ext} file")));
+        }
+        if meta.len() > READ_MAX_FILE_SIZE_BYTES && offset == 0 && limit.is_none() {
+            return Err(ToolError::InvalidInput(format!(
+                "File is {} bytes (max {READ_MAX_FILE_SIZE_BYTES} for a full read). Use offset and limit to read a range, or Grep to search.",
+                meta.len()
+            )));
+        }
+        // Prefetch cache (delta L): a validated entry (same length + mtime) replaces the disk
+        // read; a miss reads from disk and warms the cache for the next read of this file.
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let text = match ctx.prefetch.get_valid(&s, meta.len(), mtime_ms) {
+            Some(t) => t,
+            None => {
+                let bytes = fs::read(&path)?;
+                if bytes[..bytes.len().min(8000)].contains(&0) {
+                    return Err(ToolError::InvalidInput("file looks binary (contains NUL bytes)".into()));
+                }
+                let t = String::from_utf8_lossy(&bytes).into_owned();
+                ctx.prefetch.fill(&s, t.clone(), meta.len(), mtime_ms);
+                t
+            }
+        };
+        crate::lock_recover(&ctx.read_files).insert(s.clone(), hash64(&text));
+        if text.is_empty() {
+            return Ok(ToolOutput::ok("(the file exists but is empty)").with_meta(json!({"filePath":s,"numLines":0,"totalLines":0})));
+        }
+        let lines: Vec<&str> = text.split('\n').collect();
+        let total = if text.ends_with('\n') { lines.len() - 1 } else { lines.len() };
+        let start = offset.saturating_sub(1).min(total); // offset is 1-based
+        let n = limit.unwrap_or(READ_DEFAULT_MAX_LINES).min(READ_DEFAULT_MAX_LINES.max(limit.unwrap_or(0)));
+        let end = (start + n).min(total);
+        let mut out = String::new();
+        for (i, l) in lines[start..end].iter().enumerate() {
+            let l = l.strip_suffix('\r').unwrap_or(l);
+            out.push_str(&format!("{:>6}\t{}\n", start + i + 1, truncate_chars(l, MAX_LINE_CHARS)));
+        }
+        if start >= total {
+            out = format!("(offset {offset} is past the end of the file; it has {total} lines)\n");
+        } else if end < total {
+            out.push_str(&format!("[showing lines {}-{} of {total}; pass offset={} to continue]\n", start + 1, end, end + 1));
+        }
+        let turn = ctx.turn.load(std::sync::atomic::Ordering::SeqCst);
+        let shown = crate::lock_recover(&ctx.read_cache).filter(&s, &out, turn, offset, limit);
+        Ok(ToolOutput::ok(shown).with_meta(json!({"filePath":s,"startLine":start+1,"numLines":end-start,"totalLines":total})))
+    }
+}
+
+// ---------------------------------------------------------------- edit core
+#[derive(Debug)]
+pub struct Applied {
+    pub content: String,
+    pub count: usize,
+    pub strategy: &'static str,
+}
+
+pub fn apply_edit(content: &str, old: &str, new: &str, replace_all: bool) -> Result<Applied, ToolError> {
+    if old == new {
+        return Err(ToolError::InvalidInput("No changes: old_string and new_string are identical".into()));
+    }
+    if old.is_empty() {
+        return Err(ToolError::InvalidInput("old_string is empty (only allowed when creating a new file)".into()));
+    }
+    let crlf = content.contains("\r\n") && !old.contains('\r');
+    let (old_c, new_c) = if crlf { (old.replace('\n', "\r\n"), new.replace('\n', "\r\n")) } else { (old.to_string(), new.to_string()) };
+    let n = content.matches(old_c.as_str()).count();
+    if n == 1 || (n > 1 && replace_all) {
+        let out = if replace_all { content.replace(old_c.as_str(), &new_c) } else { content.replacen(old_c.as_str(), &new_c, 1) };
+        return Ok(Applied { content: out, count: n, strategy: "exact" });
+    }
+    if n > 1 {
+        return Err(ToolError::InvalidInput(format!(
+            "Found {n} matches of old_string. Add more surrounding context to make it unique, or set replace_all=true."
+        )));
+    }
+    // Fallback chain, ported from the reference edit-matchers (apps/zcode-cli
+    // packages/core/src/tool/edit-matchers.ts). First strategy with a single distinct
+    // candidate wins; several distinct candidates in one strategy are ambiguous; broad
+    // line matchers are skipped under replace_all.
+    for (strategy, candidates) in fallback_candidates(content, &old_c, replace_all) {
+        if candidates.is_empty() {
+            continue;
+        }
+        let mut uniq: Vec<&String> = vec![];
+        for c in &candidates {
+            if !uniq.contains(&c) {
+                uniq.push(c);
+            }
+        }
+        if uniq.len() > 1 {
+            return Err(ToolError::InvalidInput(format!(
+                "Found {} matches of old_string via {strategy} matching. Add more surrounding context to make it unique.",
+                candidates.len()
+            )));
+        }
+        let actual = uniq[0];
+        // quote normalization matches the file's curly quotes against straight quotes in
+        // old_string; the replacement keeps the file's quote style
+        let replacement = if strategy == "quote-normalized" {
+            preserve_quote_style(&old_c, actual, &new_c)
+        } else if strategy == "escape-normalized" {
+            unescape_visible(&new_c)
+        } else {
+            new_c.clone()
+        };
+        let out = content.replacen(actual.as_str(), &replacement, 1);
+        return Ok(Applied { content: out, count: candidates.len(), strategy });
+    }
+    Err(ToolError::InvalidInput("String to replace not found in file. It must match exactly, including whitespace and indentation.".into()))
+}
+
+/// (strategy name, candidate actual strings from the file) for each fallback matcher, in
+/// reference order. Empty candidate lists are skipped by the caller.
+fn fallback_candidates(content: &str, search: &str, replace_all: bool) -> Vec<(&'static str, Vec<String>)> {
+    let mut out: Vec<(&'static str, Vec<String>)> = vec![];
+    // quote_normalized: curly quotes in the file match straight quotes in old_string
+    let nc = normalize_quotes(content);
+    let ns = normalize_quotes(search);
+    if ns != search || nc != content {
+        out.push(("quote-normalized", normalized_substrings(content, &nc, &ns)));
+    }
+    // line_number_prefix_stripped: old_string pasted from Read output ("12: ..." / "12\t...")
+    if let Some(stripped) = strip_line_number_prefixes(search) {
+        if stripped != search {
+            out.push(("line-number-stripped", substring_matches(content, &stripped)));
+        }
+    }
+    // escape_normalized: old_string carries literal \n / \t / \" sequences
+    let unescaped = unescape_visible(search);
+    if unescaped != search {
+        out.push(("escape-normalized", substring_matches(content, &unescaped)));
+    }
+    // unicode_escape_normalized: old_string carries \uXXXX escapes
+    let unescaped_u = unescape_unicode(search);
+    if unescaped_u != search {
+        out.push(("unicode-escape-normalized", substring_matches(content, &unescaped_u)));
+    }
+    if !replace_all {
+        out.push(("line-trimmed", line_window_matches(content, search, |a, b| a.iter().zip(b).all(|(x, y)| x.trim() == y.trim()))));
+        out.push(("indentation-flexible", line_window_matches(content, search, |a, b| remove_common_indent(a) == remove_common_indent(b))));
+        out.push(("block-anchor", block_anchor_matches(content, search)));
+    }
+    out
+}
+
+fn substring_matches(content: &str, needle: &str) -> Vec<String> {
+    if needle.is_empty() {
+        return vec![];
+    }
+    let mut v = vec![];
+    let mut pos = 0;
+    while let Some(i) = content[pos..].find(needle) {
+        v.push(needle.to_string());
+        pos += i + needle.len().max(1);
+    }
+    v
+}
+
+/// Find normalized-needle matches in normalized-content, returning the corresponding
+/// substrings of the ORIGINAL content. Normalization is 1:1 per char, so char indices align.
+fn normalized_substrings(content: &str, norm_content: &str, norm_search: &str) -> Vec<String> {
+    if norm_search.is_empty() {
+        return vec![];
+    }
+    let char_len = norm_search.chars().count();
+    let offsets: Vec<usize> = content.char_indices().map(|(b, _)| b).chain(std::iter::once(content.len())).collect();
+    let mut v = vec![];
+    let mut pos = 0;
+    while let Some(i) = norm_content[pos..].find(norm_search) {
+        let start_char = norm_content[..pos + i].chars().count();
+        let end_char = start_char + char_len;
+        if end_char <= offsets.len() - 1 || end_char == offsets.len() {
+            let (bs, be) = (offsets[start_char], offsets[end_char.min(offsets.len() - 1)]);
+            v.push(content[bs..be].to_string());
+        }
+        pos += i + norm_search.len().max(1);
+    }
+    v
+}
+
+fn normalize_quotes(v: &str) -> String {
+    v.replace(['\u{2018}', '\u{2019}'], "'").replace(['\u{201C}', '\u{201D}'], "\"")
+}
+
+fn preserve_quote_style(old: &str, actual: &str, new: &str) -> String {
+    if old == actual {
+        return new.to_string();
+    }
+    let mut r = new.to_string();
+    if actual.contains('\u{201C}') || actual.contains('\u{201D}') {
+        r = apply_curly_double(&r);
+    }
+    if actual.contains('\u{2018}') || actual.contains('\u{2019}') {
+        r = apply_curly_single(&r);
+    }
+    r
+}
+
+fn opening_quote_context(chars: &[char], i: usize) -> bool {
+    if i == 0 {
+        return true;
+    }
+    matches!(chars[i - 1], ' ' | '\t' | '\n' | '\r' | '(' | '[' | '{' | '\u{2014}' | '\u{2013}')
+}
+
+fn apply_curly_double(v: &str) -> String {
+    let chars: Vec<char> = v.chars().collect();
+    chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            if c != '"' {
+                return c;
+            }
+            if opening_quote_context(&chars, i) {
+                '\u{201C}'
+            } else {
+                '\u{201D}'
+            }
+        })
+        .collect()
+}
+
+fn apply_curly_single(v: &str) -> String {
+    let chars: Vec<char> = v.chars().collect();
+    chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            if c != '\'' {
+                return c;
+            }
+            let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+            let next = chars.get(i + 1).copied();
+            if prev.map(|p| p.is_alphabetic()).unwrap_or(false) && next.map(|n| n.is_alphabetic()).unwrap_or(false) {
+                return '\u{2019}';
+            }
+            if opening_quote_context(&chars, i) {
+                '\u{2018}'
+            } else {
+                '\u{2019}'
+            }
+        })
+        .collect()
+}
+
+/// Strip Read-style line number prefixes ("12: text" or "12\ttext") from every line;
+/// None unless ALL lines carry a prefix.
+fn strip_line_number_prefixes(search: &str) -> Option<String> {
+    let mut out = Vec::new();
+    for line in search.split('\n') {
+        let b = line.as_bytes();
+        let mut i = 0;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == 0 {
+            return None;
+        }
+        if b[i..].starts_with(b": ") {
+            out.push(&line[i + 2..]);
+        } else if b[i] == b'\t' {
+            out.push(&line[i + 1..]);
+        } else {
+            return None;
+        }
+    }
+    Some(out.join("\n"))
+}
+
+fn unescape_visible(search: &str) -> String {
+    let b: Vec<char> = search.chars().collect();
+    let mut out = String::with_capacity(search.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == '\\' && i + 1 < b.len() {
+            let t = b[i + 1];
+            let r = match t {
+                'n' => Some('\n'),
+                't' => Some('\t'),
+                'r' => Some('\r'),
+                '"' | '\'' | '`' | '\\' | '$' => Some(t),
+                _ => None,
+            };
+            if let Some(r) = r {
+                out.push(r);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+fn unescape_unicode(search: &str) -> String {
+    let b: Vec<char> = search.chars().collect();
+    let mut out = String::with_capacity(search.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == '\\' && i + 1 < b.len() && b[i + 1] == '\\' {
+            out.push('\\');
+            out.push('\\');
+            i += 2;
+            continue;
+        }
+        if b[i] == '\\' && i + 5 < b.len() + 1 && b.get(i + 1) == Some(&'u') {
+            let hex: String = b[i + 2..(i + 6).min(b.len())].iter().collect();
+            if hex.len() == 4 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    out.push(c);
+                    i += 6;
+                    continue;
+                }
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Sliding line-window matcher over the file; `eq` compares the file's window with the
+/// search lines. Candidates are the file's actual matched blocks.
+fn line_window_matches(content: &str, search: &str, eq: impl Fn(&[&str], &[&str]) -> bool) -> Vec<String> {
+    let slines: Vec<&str> = search.split('\n').collect();
+    let slines: &[&str] = if slines.last() == Some(&"") { &slines[..slines.len() - 1] } else { &slines };
+    let clines: Vec<&str> = content.split('\n').collect();
+    let mut v = vec![];
+    if slines.is_empty() || slines.len() > clines.len() {
+        return v;
+    }
+    for i in 0..=clines.len() - slines.len() {
+        let block = &clines[i..i + slines.len()];
+        if eq(block, slines) {
+            v.push(block.join("\n"));
+        }
+    }
+    v
+}
+
+fn remove_common_indent(lines: &[&str]) -> String {
+    let min = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start_matches([' ', '\t']).len())
+        .min();
+    match min {
+        None => lines.join("\n"),
+        Some(m) => lines
+            .iter()
+            .map(|l| if l.trim().is_empty() { l.to_string() } else { l.get(m..).unwrap_or(l).to_string() })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// First/last line anchors plus average middle-line similarity >= 0.8 (reference rule).
+fn block_anchor_matches(content: &str, search: &str) -> Vec<String> {
+    let slines: Vec<&str> = search.split('\n').collect();
+    let slines: &[&str] = if slines.last() == Some(&"") { &slines[..slines.len() - 1] } else { &slines };
+    let clines: Vec<&str> = content.split('\n').collect();
+    if slines.len() < 3 || slines.len() > clines.len() {
+        return vec![];
+    }
+    let (first, last) = (slines[0].trim(), slines[slines.len() - 1].trim());
+    let mut v = vec![];
+    for i in 0..=clines.len() - slines.len() {
+        let block = &clines[i..i + slines.len()];
+        if block[0].trim() != first || block[block.len() - 1].trim() != last {
+            continue;
+        }
+        let mut total = 0.0f64;
+        let mut count = 0usize;
+        for k in 1..block.len() - 1 {
+            total += line_similarity(block[k].trim(), slines[k].trim());
+            count += 1;
+        }
+        let avg = if count == 0 { 1.0 } else { total / count as f64 };
+        if avg >= 0.8 {
+            v.push(block.join("\n"));
+        }
+    }
+    v
+}
+
+fn line_similarity(a: &str, b: &str) -> f64 {
+    if a == b {
+        return 1.0;
+    }
+    let max = a.chars().count().max(b.chars().count());
+    if max == 0 {
+        return 1.0;
+    }
+    1.0 - levenshtein(a, b) as f64 / max as f64
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = if ca == *cb { 0 } else { 1 };
+            cur.push((prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+fn check_fresh(ctx: &ToolCtx, key: &str, current: &str) -> Result<(), ToolError> {
+    if !ctx.require_read_before_edit {
+        return Ok(());
+    }
+    match crate::lock_recover(&ctx.read_files).get(key) {
+        None => Err(ToolError::InvalidInput("File has not been read yet. Read it first before writing to it.".into())),
+        Some(h) if *h != hash64(current) => {
+            Err(ToolError::InvalidInput("File has been modified since it was read. Read it again before editing.".into()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn commit(ctx: &ToolCtx, path: &Path, key: &str, content: &str) -> Result<(), ToolError> {
+    let one = [path.to_path_buf()];
+    ctx.history_before(&one);
+    write_atomic(path, content)?;
+    ctx.history_after(&one);
+    crate::lock_recover(&ctx.read_files).insert(key.to_string(), hash64(content));
+    crate::lock_recover(&ctx.read_cache).invalidate(key);
+    // Write-through prefetch (delta L): the post-edit re-read is served from this entry.
+    let mtime_ms = fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    ctx.prefetch.fill(key, content.to_string(), content.len() as u64, mtime_ms);
+    Ok(())
+}
+
+// ---------------------------------------------------------------- Write
+pub struct Write;
+impl Tool for Write {
+    fn name(&self) -> &str {
+        "Write"
+    }
+    fn description(&self) -> String {
+        "Writes a file to the local filesystem, overwriting an existing file (which must have been Read first). Creates parent directories. Prefer Edit for changes to existing files.".into()
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{
+            "file_path":{"type":"string","description":"The absolute path to the file to write (must be absolute, not relative)"},
+            "content":{"type":"string","description":"The content to write to the file"}
+        },"required":["file_path","content"],"additionalProperties":false})
+    }
+    fn kind(&self) -> ToolKind {
+        ToolKind::Edit
+    }
+    fn paths(&self, ctx: &ToolCtx, input: &Value) -> Vec<PathBuf> {
+        path_of(ctx, input).into_iter().collect()
+    }
+    fn call(&self, ctx: &ToolCtx, input: Value) -> ToolResult {
+        let raw = str_arg(&input, "file_path")?;
+        let path = ctx.resolve(raw);
+        let content = str_arg(&input, "content")?;
+        let key = path.to_string_lossy().to_string();
+        // Device-debug marker: shows the real write target (post-remap) against the session cwd,
+        // so an empty Files panel can be told apart from a write outside the workspace.
+        log::info!(target: "REEV", "REEV_WRITE resolved={} cwd={} input={raw:?}", crate::canon_existing(&path).display(), ctx.cwd().display());
+        if path.is_dir() {
+            return Err(ToolError::InvalidInput(format!("{key} is a directory")));
+        }
+        if path.exists() {
+            let old = read_utf8_for_edit(&path)?;
+            check_fresh(ctx, &key, &old)?;
+            commit(ctx, &path, &key, content)?;
+            let diff = reev_context::edit_result(&key, &old, content, 3);
+            Ok(ToolOutput::ok(format!("The file {key} has been updated.\n{diff}")).with_meta(json!({"type":"update","filePath":key})))
+        } else {
+            commit(ctx, &path, &key, content)?;
+            Ok(ToolOutput::ok(format!("File created successfully at: {key} ({} lines)", content.lines().count()))
+                .with_meta(json!({"type":"create","filePath":key})))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Edit
+pub struct Edit;
+impl Tool for Edit {
+    fn name(&self) -> &str {
+        "Edit"
+    }
+    fn description(&self) -> String {
+        "Performs an exact string replacement in a file. The file must have been Read first. old_string must be unique unless replace_all is true. An empty old_string on a non-existent file creates it.".into()
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{
+            "file_path":{"type":"string","description":"The absolute path to the file to modify"},
+            "old_string":{"type":"string","description":"The text to replace"},
+            "new_string":{"type":"string","description":"The text to replace it with (must be different from old_string)"},
+            "replace_all":{"type":"boolean","default":false,"description":"Replace all occurrences of old_string (default false)"}
+        },"required":["file_path","old_string","new_string"],"additionalProperties":false})
+    }
+    fn kind(&self) -> ToolKind {
+        ToolKind::Edit
+    }
+    fn paths(&self, ctx: &ToolCtx, input: &Value) -> Vec<PathBuf> {
+        path_of(ctx, input).into_iter().collect()
+    }
+    fn call(&self, ctx: &ToolCtx, input: Value) -> ToolResult {
+        let path = ctx.resolve(str_arg(&input, "file_path")?);
+        let old = str_arg(&input, "old_string")?;
+        let new = str_arg(&input, "new_string")?;
+        let all = bool_arg(&input, "replace_all").unwrap_or(false);
+        let key = path.to_string_lossy().to_string();
+        if !path.exists() {
+            if old.is_empty() {
+                commit(ctx, &path, &key, new)?;
+                return Ok(ToolOutput::ok(format!("File created successfully at: {key}")).with_meta(json!({"filePath":key,"created":true})));
+            }
+            return Err(ToolError::NotFound(format!("File does not exist: {key}")));
+        }
+        let content = read_utf8_for_edit(&path)?;
+        if old.is_empty() {
+            if content.trim().is_empty() {
+                commit(ctx, &path, &key, new)?;
+                return Ok(ToolOutput::ok(format!("The file {key} has been updated.")));
+            }
+            return Err(ToolError::InvalidInput("Cannot create new file - file already exists.".into()));
+        }
+        check_fresh(ctx, &key, &content)?;
+        let a = apply_edit(&content, old, new, all)?;
+        commit(ctx, &path, &key, &a.content)?;
+        let diff = reev_context::edit_result(&key, &content, &a.content, 3);
+        Ok(ToolOutput::ok(format!("The file {key} has been updated ({} replacement{}).\n{diff}", a.count, if a.count == 1 { "" } else { "s" }))
+            .with_meta(json!({"filePath":key,"replaceAll":all,"numReplacements":a.count,"matchStrategy":a.strategy})))
+    }
+}
+
+// ---------------------------------------------------------------- MultiEdit
+pub struct MultiEdit;
+impl Tool for MultiEdit {
+    fn name(&self) -> &str {
+        "MultiEdit"
+    }
+    fn description(&self) -> String {
+        "Applies several Edit operations to one file atomically, in order. If any edit fails, none are applied.".into()
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{
+            "file_path":{"type":"string"},
+            "edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{
+                "old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean","default":false}
+            },"required":["old_string","new_string"]}}
+        },"required":["file_path","edits"],"additionalProperties":false})
+    }
+    fn kind(&self) -> ToolKind {
+        ToolKind::Edit
+    }
+    fn paths(&self, ctx: &ToolCtx, input: &Value) -> Vec<PathBuf> {
+        path_of(ctx, input).into_iter().collect()
+    }
+    fn call(&self, ctx: &ToolCtx, input: Value) -> ToolResult {
+        let path = ctx.resolve(str_arg(&input, "file_path")?);
+        let edits = input.get("edits").and_then(Value::as_array).ok_or_else(|| ToolError::InvalidInput("`edits` (array) is required".into()))?;
+        if edits.is_empty() {
+            return Err(ToolError::InvalidInput("`edits` must not be empty".into()));
+        }
+        let key = path.to_string_lossy().to_string();
+        let content = read_utf8_for_edit(&path)?;
+        check_fresh(ctx, &key, &content)?;
+        let mut cur = content.clone();
+        for (i, e) in edits.iter().enumerate() {
+            let old = str_arg(e, "old_string")?;
+            let new = str_arg(e, "new_string")?;
+            let all = bool_arg(e, "replace_all").unwrap_or(false);
+            cur = apply_edit(&cur, old, new, all).map_err(|er| ToolError::InvalidInput(format!("edit #{}: {er}", i + 1)))?.content;
+        }
+        commit(ctx, &path, &key, &cur)?;
+        let diff = reev_context::edit_result(&key, &content, &cur, 3);
+        Ok(ToolOutput::ok(format!("Applied {} edits to {key}.\n{diff}", edits.len())).with_meta(json!({"filePath":key,"numEdits":edits.len()})))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ctx_for_tests, Registry};
+
+    #[test]
+    fn root_remap_sends_files_dir_writes_into_workspace() {
+        // Device 29d3c22: a relative Write ran under the app files dir (outside the workspace the
+        // Files panel shows), so the panel stayed empty. The remap routes such paths into workspace.
+        let d = tempfile::tempdir().unwrap();
+        let files = d.path().join("files");
+        let ws = files.join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        let ctx = ctx_for_tests(&files); // cwd = files dir (a persisted pre-workspace cwd)
+        ctx.set_root_remap(files.clone(), ws.clone());
+        let r = Registry::with_builtin();
+        // relative path under the old cwd lands in the workspace
+        let w = r.execute(&ctx, "Write", json!({"file_path":"a.txt","content":"hi"}));
+        assert!(!w.is_error, "{}", w.text);
+        assert!(ws.join("a.txt").is_file(), "relative write should land in workspace");
+        assert!(!files.join("a.txt").exists());
+        // absolute path under the files dir but outside the workspace is remapped too
+        let abs = files.join("docs").join("b.txt");
+        let w2 = r.execute(&ctx, "Write", json!({"file_path":abs.to_str().unwrap(),"content":"yo"}));
+        assert!(!w2.is_error, "{}", w2.text);
+        assert!(ws.join("docs").join("b.txt").is_file(), "absolute write should land in workspace");
+        // gen-ui widget output is the exception: the directive path must stay where the model wrote it
+        let g = files.join("gen-ui").join("widgets").join("w.html");
+        let w5 = r.execute(&ctx, "Write", json!({"file_path":g.to_str().unwrap(),"content":"<p/>"}));
+        assert!(!w5.is_error, "{}", w5.text);
+        assert!(g.is_file(), "gen-ui widget must land at the path it was written to");
+        assert!(!ws.join("gen-ui").exists(), "and must not be duplicated into the workspace");
+        // Read resolves through the same remap
+        let rd = r.execute(&ctx, "Read", json!({"file_path":"a.txt"}));
+        assert!(rd.text.contains("hi"), "{}", rd.text);
+        // paths already inside the workspace stay put
+        let c = ws.join("c.txt");
+        let w3 = r.execute(&ctx, "Write", json!({"file_path":c.to_str().unwrap(),"content":"z"}));
+        assert!(!w3.is_error, "{}", w3.text);
+        assert!(c.is_file());
+        // a path outside the files dir is untouched by the remap (the sandbox still refuses it)
+        let other = d.path().join("other.txt");
+        let w4 = r.execute(&ctx, "Write", json!({"file_path":other.to_str().unwrap(),"content":"q"}));
+        assert!(w4.is_error && w4.text.contains("outside the workspace sandbox"), "{}", w4.text);
+        assert!(!other.exists() && !ws.join("..").join("other.txt").exists());
+    }
+
+    #[test]
+    fn edit_over_huge_file_is_refused_before_reading() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = ctx_for_tests(d.path());
+        let r = Registry::with_builtin();
+        let p = d.path().join("big.log");
+        fs::write(&p, vec![b'a'; (EDIT_MAX_FILE_SIZE_BYTES + 1) as usize]).unwrap();
+        let ps = p.to_str().unwrap();
+        let e = r.execute(&ctx, "Edit", json!({"file_path":ps,"old_string":"a","new_string":"b"}));
+        assert!(e.is_error && e.text.contains("max"), "{}", e.text);
+        let w = r.execute(&ctx, "Write", json!({"file_path":ps,"content":"x"}));
+        assert!(w.is_error && w.text.contains("max"), "{}", w.text);
+        let m = r.execute(&ctx, "MultiEdit", json!({"file_path":ps,"edits":[{"old_string":"a","new_string":"b"}]}));
+        assert!(m.is_error && m.text.contains("max"), "{}", m.text);
+        // creating a new file is unaffected
+        let np = d.path().join("new.txt");
+        let w = r.execute(&ctx, "Write", json!({"file_path":np.to_str().unwrap(),"content":"x"}));
+        assert!(!w.is_error, "{}", w.text);
+    }
+
+    #[test]
+    fn read_write_edit_flow() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = ctx_for_tests(d.path());
+        let r = Registry::with_builtin();
+        let p = d.path().join("a.txt");
+        let ps = p.to_str().unwrap();
+        let w = r.execute(&ctx, "Write", json!({"file_path":ps,"content":"مرحبا بالعالم\nline two\nline three\n"}));
+        assert!(!w.is_error, "{}", w.text);
+        // edit before read fails? we wrote it ourselves so tracked; simulate a new session
+        let ctx2 = ctx_for_tests(d.path());
+        let e = r.execute(&ctx2, "Edit", json!({"file_path":ps,"old_string":"line two","new_string":"LINE 2"}));
+        assert!(e.is_error && e.text.contains("not been read"), "{}", e.text);
+        let rd = r.execute(&ctx2, "Read", json!({"file_path":ps}));
+        assert!(rd.text.contains("     1\tمرحبا بالعالم"), "{}", rd.text);
+        let e = r.execute(&ctx2, "Edit", json!({"file_path":ps,"old_string":"line two","new_string":"LINE 2"}));
+        assert!(!e.is_error, "{}", e.text);
+        assert!(e.text.contains("-line two") && e.text.contains("+LINE 2"));
+        assert_eq!(fs::read_to_string(&p).unwrap(), "مرحبا بالعالم\nLINE 2\nline three\n");
+        // stale detection
+        fs::write(&p, "changed\n").unwrap();
+        let e = r.execute(&ctx2, "Edit", json!({"file_path":ps,"old_string":"changed","new_string":"x"}));
+        assert!(e.is_error && e.text.contains("modified since"), "{}", e.text);
+    }
+
+    #[test]
+    fn read_dedupe_offset_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = ctx_for_tests(d.path());
+        let r = Registry::with_builtin();
+        let p = d.path().join("b.txt");
+        fs::write(&p, (1..=10).map(|i| format!("l{i}\n")).collect::<String>()).unwrap();
+        let ps = p.to_str().unwrap();
+        let a = r.execute(&ctx, "Read", json!({"file_path":ps,"offset":3,"limit":2}));
+        assert!(a.text.contains("     3\tl3") && a.text.contains("     4\tl4") && !a.text.contains("l5"), "{}", a.text);
+        assert!(a.text.contains("offset=5"));
+        let b = r.execute(&ctx, "Read", json!({"file_path":ps,"offset":"3","limit":"2"}));
+        assert!(b.text.contains("unchanged"), "{}", b.text);
+    }
+
+    #[test]
+    fn edit_rules() {
+        assert!(apply_edit("a a", "a", "b", false).is_err());
+        assert_eq!(apply_edit("a a", "a", "b", true).unwrap().content, "b b");
+        assert!(apply_edit("x", "x", "x", false).is_err());
+        let r = apply_edit("  foo(1)   \nbar\n", "  foo(1)\nbar", "baz", false).unwrap();
+        assert_eq!(r.strategy, "line-trimmed");
+        assert_eq!(r.content, "baz\n");
+        let r = apply_edit("a\r\nb\r\n", "a\nb", "c\nd", false).unwrap();
+        assert_eq!(r.content, "c\r\nd\r\n");
+    }
+
+    #[test]
+    fn multiedit_atomic() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = ctx_for_tests(d.path());
+        let r = Registry::with_builtin();
+        let p = d.path().join("m.txt");
+        fs::write(&p, "one two three").unwrap();
+        let ps = p.to_str().unwrap();
+        r.execute(&ctx, "Read", json!({"file_path":ps}));
+        let bad = r.execute(&ctx, "MultiEdit", json!({"file_path":ps,"edits":[{"old_string":"one","new_string":"1"},{"old_string":"zzz","new_string":"3"}]}));
+        assert!(bad.is_error);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "one two three");
+        let ok = r.execute(&ctx, "MultiEdit", json!({"file_path":ps,"edits":[{"old_string":"one","new_string":"1"},{"old_string":"two","new_string":"2"}]}));
+        assert!(!ok.is_error, "{}", ok.text);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "1 2 three");
+    }
+
+    #[test]
+    fn sandbox_blocks_outside() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = ctx_for_tests(d.path());
+        let r = Registry::with_builtin();
+        let o = r.execute(&ctx, "Read", json!({"file_path":"/etc/hostname"}));
+        assert!(o.is_error && o.text.contains("sandbox"), "{}", o.text);
+        let o = r.execute(&ctx, "Write", json!({"file_path":"../escape.txt","content":"x"}));
+        assert!(o.is_error && o.text.contains("sandbox"), "{}", o.text);
+    }
+
+    #[test]
+    fn write_through_prefetch_serves_post_edit_read() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = ctx_for_tests(d.path());
+        let r = Registry::with_builtin();
+        let p = d.path().join("wt.txt");
+        let ps = p.to_str().unwrap();
+        r.execute(&ctx, "Write", json!({"file_path": ps, "content": "v1\n"}));
+        let rd = r.execute(&ctx, "Read", json!({"file_path": ps}));
+        assert!(!rd.is_error, "{}", rd.text);
+        // the first read was served by the Write's write-through entry, no disk read
+        assert!(ctx.prefetch.stats.hits.load(std::sync::atomic::Ordering::SeqCst) >= 1, "post-write read should hit the write-through entry");
+        r.execute(&ctx, "Edit", json!({"file_path": ps, "old_string": "v1", "new_string": "v2"}));
+        let rd = r.execute(&ctx, "Read", json!({"file_path": ps}));
+        assert!(rd.text.contains("v2"), "{}", rd.text);
+        assert!(ctx.prefetch.stats.stale.load(std::sync::atomic::Ordering::SeqCst) == 0, "no stale serves in this flow");
+        // external modification invalidates the entry (mtime/len change) -> real disk read
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(&p, "external\n").unwrap();
+        let rd = r.execute(&ctx, "Read", json!({"file_path": ps}));
+        assert!(rd.text.contains("external"), "external edit must never be masked by the cache: {}", rd.text);
+    }
+
+    #[test]
+    fn long_arabic_line_truncates_on_char_boundary() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = ctx_for_tests(d.path());
+        let r = Registry::with_builtin();
+        let p = d.path().join("ar.txt");
+        fs::write(&p, "ع".repeat(5000)).unwrap();
+        let o = r.execute(&ctx, "Read", json!({"file_path":p.to_str().unwrap()}));
+        assert!(!o.is_error && o.text.contains("[line truncated]"));
+    }
+
+    #[test]
+    fn history_hook_wraps_edits() {
+        use std::sync::{Arc, Mutex};
+        struct H(Mutex<Vec<String>>);
+        impl crate::ports::FileHistoryPort for H {
+            fn before_edit(&self, s: &str, t: &str, _r: &std::path::Path, p: &[PathBuf]) -> Result<(), String> {
+                self.0.lock().unwrap().push(format!("before {s} {t} {}", p.len()));
+                Err("store down".into())
+            }
+            fn after_edit(&self, s: &str, t: &str, _r: &std::path::Path, p: &[PathBuf]) -> Result<(), String> {
+                self.0.lock().unwrap().push(format!("after {s} {t} {}", p.len()));
+                Ok(())
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let ctx = crate::ctx_for_tests(d.path());
+        let h = Arc::new(H(Mutex::new(vec![])));
+        *ctx.history.lock().unwrap() = Some(h.clone());
+        ctx.call.lock().unwrap().session_id = "s1".into();
+        ctx.call.lock().unwrap().turn_id = "t1".into();
+        let r = crate::Registry::with_builtin();
+        let p = d.path().join("ع.txt");
+        let o = r.execute(&ctx, "Write", json!({"file_path":p.to_str().unwrap(),"content":"مرحبا"}));
+        assert!(!o.is_error);
+        assert_eq!(*h.0.lock().unwrap(), vec!["before s1 t1 1", "after s1 t1 1"]);
+    }
+}
+
+#[cfg(test)]
+mod matcher_tests {
+    use super::*;
+
+    #[test]
+    fn quote_normalized_matches_and_preserves_file_style() {
+        // file uses curly quotes, model sent straight quotes
+        let r = apply_edit("say \u{201C}hi\u{201D} loudly", "say \"hi\" loudly", "say \"bye\" loudly", false).unwrap();
+        assert_eq!(r.strategy, "quote-normalized");
+        assert_eq!(r.content, "say \u{201C}bye\u{201D} loudly");
+    }
+
+    #[test]
+    fn line_number_prefixes_stripped() {
+        // model pasted Read output back as old_string
+        let r = apply_edit("alpha\nbeta\ngamma\n", "2: beta", "BETA", false).unwrap();
+        assert_eq!(r.strategy, "line-number-stripped");
+        assert_eq!(r.content, "alpha\nBETA\ngamma\n");
+        let r = apply_edit("alpha\nbeta\n", "1\talpha", "A", false).unwrap();
+        assert_eq!(r.strategy, "line-number-stripped");
+        assert_eq!(r.content, "A\nbeta\n");
+    }
+
+    #[test]
+    fn escape_normalized_unescapes_newlines() {
+        let r = apply_edit("one\ntwo\n", "one\\ntwo", "1\n2", false).unwrap();
+        assert_eq!(r.strategy, "escape-normalized");
+        assert_eq!(r.content, "1\n2\n");
+    }
+
+    #[test]
+    fn unicode_escape_normalized() {
+        let r = apply_edit("price: 5\u{20AC} total", "price: 5\\u20AC total", "price: 6\u{20AC} total", false).unwrap();
+        assert_eq!(r.strategy, "unicode-escape-normalized");
+        assert_eq!(r.content, "price: 6\u{20AC} total");
+    }
+
+    #[test]
+    fn indentation_flexible_multiline() {
+        let file = "fn f() {\n        let a = 1;\n        let b = 2;\n}\n";
+        let r = apply_edit(file, "let a = 1;\n    let b = 2;", "let a = 9;\n    let b = 9;", false).unwrap();
+        assert!(r.strategy == "line-trimmed" || r.strategy == "indentation-flexible", "{}", r.strategy);
+        assert!(r.content.contains("let a = 9;") && r.content.contains("let b = 9;"), "{}", r.content);
+    }
+
+    #[test]
+    fn block_anchor_tolerates_middle_drift() {
+        let file = "START\nsomething slightly different here\nEND\n";
+        let r = apply_edit(file, "START\nsomething slightly diffrent here\nEND", "START\nnew middle\nEND", false).unwrap();
+        assert_eq!(r.strategy, "block-anchor");
+        assert_eq!(r.content, "START\nnew middle\nEND\n");
+    }
+
+    #[test]
+    fn identical_blocks_dedupe_by_value() {
+        // reference toMatchResult: candidates with one distinct value match, first is replaced
+        let r = apply_edit("x = 1;\nx = 1;\n", " x = 1; ", "x = 2;", false).unwrap();
+        assert_eq!(r.strategy, "line-trimmed");
+        assert_eq!(r.content, "x = 2;\nx = 1;\n");
+    }
+
+    #[test]
+    fn distinct_broad_matches_are_ambiguous() {
+        let e = apply_edit("x = 1;\ny = 1;\n", "x = 1;", "x = 2;", false);
+        // exact single match here, so use a trimmed variant that only a broad matcher finds twice
+        let e2 = apply_edit("  a += 1;\n    a += 1;\n", "a += 1;", "a += 2;", false).unwrap_err();
+        assert!(e2.to_string().contains("context"), "{e2}");
+        let _ = e;
+    }
+
+    #[test]
+    fn replace_all_skips_broad_matchers() {
+        // under replace_all only exact/quote/escape families apply: a multi-line old_string
+        // that exact search cannot find must not be fuzzy-matched
+        assert!(apply_edit("  foo\n  foo\n", "foo\nfoo", "bar", true).is_err());
+        assert_eq!(apply_edit("foo\nfoo\n", "foo", "bar", true).unwrap().content, "bar\nbar\n");
+    }
+}

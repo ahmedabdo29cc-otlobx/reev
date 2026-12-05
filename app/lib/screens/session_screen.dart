@@ -1,0 +1,1044 @@
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart' hide Row;
+import 'package:reev_composer/reev_composer.dart';
+import 'package:reev_design/reev_design.dart'
+    show ReevToaster, ReevToastKind, ReevTextField, ReevContext, ReevBanner, ReevBannerKind;
+import 'package:reev_markdown/reev_markdown.dart';
+import 'package:reev_session_pane/reev_session_pane.dart';
+import 'package:reev_state/reev_state.dart' as rs;
+import 'package:reev_timeline_rows/reev_timeline_rows.dart';
+import 'package:reev_tool_cards/reev_tool_cards.dart' as tc;
+
+import '../l10n/app_localization.dart';
+import 'quota_text.dart';
+import '../router.dart';
+import '../shell/hub_boot.dart';
+import '../shell/model_registry_hub.dart';
+import '../shell/db_profile_hub.dart';
+import '../shell/app_state.dart';
+import '../shell/followup_sync.dart';
+import '../shell/hub_error_text.dart';
+import '../shell/gen_ui_host.dart';
+import '../shell/host_services.dart';
+import '../shell/model_switch.dart';
+import '../shell/retry_stronger.dart';
+import '../shell/services.dart';
+import '../shell/side_pane_tabs.dart';
+import '../shell/speech_output_controller.dart';
+import '../shell/markdown_context.dart';
+import '../shell/mermaid_wiring.dart';
+import '../shell/conversation_composer_style.dart';
+import '../sidebar/sidebar.dart' show sanitizeSessionTitle;
+import 'active_composer_base.dart';
+import '../shell/no_model_banner.dart';
+import 'home_screen.dart' show composerLabels;
+import 'state_session_controller.dart';
+import 'user_input_card.dart';
+import '../shell/attach.dart';
+import '../shell/client_actions.dart';
+
+/// Session route body: the pane's chrome (header, task list, permission dock)
+/// over reev_state data, rows rendered by reev_timeline_rows with the real
+/// markdown renderer, composer from reev_composer.
+/// The session the side pane's selection side-chat binds to (original: the
+/// focused SessionPane registers the opener for its session). Set by the
+/// full-screen session route; embedded panes never touch it.
+final activeSessionIdProvider = StateProvider<String?>((_) => null);
+
+class SessionScreen extends ConsumerStatefulWidget {
+  const SessionScreen({
+    super.key,
+    required this.sessionId,
+    this.embedded = false,
+    this.readOnly = false,
+  });
+  final String sessionId;
+
+  /// Read-only view of someone else's session (subagent side tabs). The
+  /// transcript, its Worked group and scrolling stay; the composer is not
+  /// rendered at all and the row actions are not offered. Default false, so
+  /// every existing caller is unchanged.
+  final bool readOnly;
+
+  /// Hosted in a side-pane tab (selection side chat): bare SessionPane, no
+  /// shell chrome callbacks.
+  final bool embedded;
+  @override
+  ConsumerState<SessionScreen> createState() => _SessionScreenState();
+}
+
+class _SessionScreenState extends ConsumerState<SessionScreen> {
+  late final StateSessionController _c;
+  ProviderSubscription<rs.ConversationState>? _sub;
+  ProviderSubscription<bool>? _reasoningSub;
+  StateController<String?>? _activeSession;
+  final _tools = tc.ToolRendererRegistry();
+
+  /// A tool card's expanded state, kept outside the widget (reference
+  /// ToolLayout's module-level map keyed by toolId). The timeline only mounts
+  /// a window of rows and a collapsed group removes its children, so a card
+  /// that scrolled away or sat in a folded group used to come back collapsed
+  /// even though the user had opened it.
+  final _toolOpen = tc.OpenStateStore();
+  MdContext get _md => markdownContextFor(
+    Localizations.localeOf(context).languageCode,
+    ref.read(tableSaverProvider),
+    mermaid: ref.read(mermaidServiceProvider),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    final id = widget.sessionId;
+    if (!widget.embedded) {
+      _activeSession = ref.read(activeSessionIdProvider.notifier);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _activeSession?.state = id;
+      });
+    }
+    final transport = ref.read(rs.conversationTransportProvider);
+    _c = StateSessionController(
+      sessionId: id,
+      // Engine banners (session.updated) arrive on the hub event stream.
+      events: transport is rs.ReevWsConversationTransport
+          ? transport.client.events
+              .map((e) => (name: e.name, payload: e.payload))
+          : null,
+      quotaTextFn: (b) => !mounted
+          ? null
+          : quotaBannerText(context.r, Localizations.localeOf(context), b),
+      quotaActionLabelFn: (b) =>
+          !mounted ? null : quotaBannerActionLabel(context.r, b),
+      // Approval card: engine option labels arrive in English; map them to
+      // the chat.permission.* i18n labels like the original PermissionDialog.
+      permOptionLabelFn: (kind, name) =>
+          !mounted ? null : permissionOptionLabel(context.r, kind, name),
+      showReasoningFn: () => ref.read(showReasoningProvider),
+      // A turn from a previous process is settled to interrupted, never left
+      // painting a live Working bar over an orphaned run.
+      hubBootedAtFn: () => ref.read(hubBootedAtProvider),
+      // Composer context ring: the snapshot's `usage` is the only source; it
+      // used to be read by nobody, so the ring never had a number or a popover.
+      usageFn: (used, size) {
+        final b = ref.read(activeComposerBaseProvider);
+        if (b == null) return;
+        ref
+            .read(rs.taskRuntimeProvider(rs.TaskKey(b.workspace, id)).notifier)
+            .setUsage(rs.TaskUsage(used: used, size: size));
+      },
+      loadOlderFn: () =>
+          ref.read(rs.conversationProvider(id).notifier).loadOlder(),
+      reconnectFn: () =>
+          ref.read(rs.conversationProvider(id).notifier).retry(),
+      // Model-config error banner: its action opens the same picker sheet the
+      // composer's model chip uses (client action, so the sheet is built the
+      // one way for both).
+      // The banner's action opens the composer's model menu (the model pill
+      // menu, where the reasoning levels sit), falling back to the picker
+      // sheet when no composer is mounted for this session.
+      modelPickerFn: () {
+        final b = ref.read(activeComposerBaseProvider);
+        final open = b == null
+            ? null
+            : ref
+                .read(composerModelMenuProvider(
+                    ComposerKey(b.workspace, b.scope, id)))
+                .open;
+        if (open != null) {
+          open();
+          return;
+        }
+        handleClientAction({'type': 'openModelPicker', 'sessionId': id});
+      },
+      modelActionLabelFn: () => mounted ? context.r.chatToolbarModelLabel : null,
+      // A reasoning-level rejection is the model's own limitation: say it in
+      // the user's language and offer the model editor, never echo the
+      // engine's English detail into the transcript.
+      reasoningLevelTextFn: (code) => !mounted
+          ? null
+          : code == 'reasoning-level-not-supported'
+              ? context.r.chatModelReasoningLevelNotSupported
+              : context.r.chatModelReasoningLevelMissing,
+      stopFn: () async {
+        final sid = rs.resolveSessionId(
+            ref.read(rs.sessionIdAliasesProvider), id);
+        debugPrint('[reev.session] stop tapped $id (resolved $sid)');
+        try {
+          await ref.read(composerPortProvider).stop(sid);
+        } catch (e) {
+          debugPrint('[reev.session] stop failed $sid: $e');
+          ref.read(rs.conversationProvider(sid).notifier)
+              .markStoppedLocally();
+          if (mounted) {
+            ReevToaster.show(context,
+                message: hubErrorText(context, e),
+                kind: ReevToastKind.warning);
+          }
+        }
+      },
+      resolveFn:
+          ref.read(rs.conversationTransportProvider)
+              is rs.ReevWsConversationTransport
+          ? (i, optionId, text) async {
+              final t =
+                  ref.read(rs.conversationTransportProvider)
+                      as rs.ReevWsConversationTransport;
+              await rs.ReevInteractionCommands(
+                t,
+              ).resolvePermission(id, i, optionId, freeText: text);
+            }
+          : null,
+      resolveContentFn:
+          ref.read(rs.conversationTransportProvider)
+              is rs.ReevWsConversationTransport
+          ? (i, optionId, text, content) async {
+              final t =
+                  ref.read(rs.conversationTransportProvider)
+                      as rs.ReevWsConversationTransport;
+              await rs.ReevInteractionCommands(t).resolvePermission(
+                id,
+                i,
+                optionId,
+                freeText: text,
+                content: content,
+              );
+            }
+          : null,
+      resolveUserInputFn:
+          ref.read(rs.conversationTransportProvider)
+              is rs.ReevWsConversationTransport
+          ? (i, action, {content, optionId, freeText}) async {
+              final t =
+                  ref.read(rs.conversationTransportProvider)
+                      as rs.ReevWsConversationTransport;
+              await rs.ReevInteractionCommands(t).resolveUserInput(
+                id,
+                i,
+                action: action,
+                content: content,
+                optionId: optionId,
+                freeText: freeText,
+              );
+            }
+          : null,
+      queueCommandFn:
+          ref.read(rs.conversationTransportProvider)
+              is rs.ReevWsConversationTransport
+          ? (
+              type,
+              queueItemId,
+              baseRevision, {
+              newText,
+              beforeQueueItemId,
+            }) async {
+              final t =
+                  ref.read(rs.conversationTransportProvider)
+                      as rs.ReevWsConversationTransport;
+              final ack = await t.sendCommand(
+                type: type,
+                sessionId: id,
+                payload: {
+                  'queueItemId': queueItemId,
+                  if (newText != null) 'newText': newText,
+                  // reorderQueueItem accepts null = move to end.
+                  'beforeQueueItemId': ?beforeQueueItemId,
+                },
+                baseRevision: baseRevision,
+                commandId: rs.newCommandId(),
+              );
+              if (!ack.isAdmitted && ack.status != 'noop') {
+                throw rs.TransportError(
+                  rs.TransportErrorKind.other,
+                  '$type ${ack.status} ${ack.reasonCode ?? ''}',
+                );
+              }
+            }
+          : null,
+      editUserQueryFn:
+          ref.read(rs.conversationTransportProvider)
+              is rs.ReevWsConversationTransport
+          ? (rowId, entityId, newText, baseRevision) async {
+              final t =
+                  ref.read(rs.conversationTransportProvider)
+                      as rs.ReevWsConversationTransport;
+              final ack = await t.sendCommand(
+                type: 'editUserQuery',
+                sessionId: id,
+                payload: {
+                  'target': {'rowId': rowId, 'entityId': entityId},
+                  'newText': newText,
+                },
+                baseRevision: baseRevision,
+                commandId: rs.newCommandId(),
+              );
+              if (!ack.isAdmitted && ack.status != 'noop') {
+                throw rs.TransportError(
+                  rs.TransportErrorKind.other,
+                  'editUserQuery ${ack.status} ${ack.reasonCode ?? ''}',
+                );
+              }
+            }
+          : null,
+      forkAssistantFn:
+          ref.read(rs.conversationTransportProvider)
+              is rs.ReevWsConversationTransport
+          ? (rowId, entityId, baseRevision) async {
+              final t =
+                  ref.read(rs.conversationTransportProvider)
+                      as rs.ReevWsConversationTransport;
+              final ack = await t.sendCommand(
+                type: 'forkAssistant',
+                sessionId: id,
+                payload: {
+                  'target': {'rowId': rowId, 'entityId': entityId},
+                },
+                baseRevision: baseRevision,
+                commandId: rs.newCommandId(),
+              );
+              if (!ack.isAdmitted) {
+                throw rs.TransportError(
+                  rs.TransportErrorKind.other,
+                  'forkAssistant ${ack.status} ${ack.reasonCode ?? ''}',
+                );
+              }
+              final r = ack.result;
+              return r is Map ? r.cast<String, Object?>() : null;
+            }
+          : null,
+      retryTurnFn:
+          ref.read(rs.conversationTransportProvider)
+              is rs.ReevWsConversationTransport
+          ? (rowId, entityId, baseRevision) async {
+              final t =
+                  ref.read(rs.conversationTransportProvider)
+                      as rs.ReevWsConversationTransport;
+              final ack = await t.sendCommand(
+                type: 'retryTurn',
+                sessionId: id,
+                payload: {
+                  'target': {'rowId': rowId, 'entityId': entityId},
+                },
+                baseRevision: baseRevision,
+                commandId: rs.newCommandId(),
+              );
+              if (!ack.isAdmitted && ack.status != 'noop') {
+                throw rs.TransportError(
+                  rs.TransportErrorKind.other,
+                  'retryTurn ${ack.status} ${ack.reasonCode ?? ''}',
+                );
+              }
+            }
+          : null,
+      setAutoDrainFn:
+          ref.read(rs.conversationTransportProvider)
+              is rs.ReevWsConversationTransport
+          ? (autoDrain, baseRevision) async {
+              final t =
+                  ref.read(rs.conversationTransportProvider)
+                      as rs.ReevWsConversationTransport;
+              final ack = await t.sendCommand(
+                type: 'setAutoDrain',
+                sessionId: id,
+                payload: {'autoDrain': autoDrain},
+                baseRevision: baseRevision,
+                commandId: rs.newCommandId(),
+              );
+              if (!ack.isAdmitted && ack.status != 'noop') {
+                throw rs.TransportError(
+                  rs.TransportErrorKind.other,
+                  'setAutoDrain ${ack.status} ${ack.reasonCode ?? ''}',
+                );
+              }
+            }
+          : null,
+      hookCommandFn:
+          ref.read(rs.conversationTransportProvider)
+              is rs.ReevWsConversationTransport
+          ? (type, payload) async {
+              final t =
+                  ref.read(rs.conversationTransportProvider)
+                      as rs.ReevWsConversationTransport;
+              final ack = await t.sendCommand(
+                type: type,
+                sessionId: id,
+                payload: payload,
+                commandId: rs.newCommandId(),
+              );
+              if (!ack.isAdmitted && ack.status != 'noop') {
+                throw rs.TransportError(
+                  rs.TransportErrorKind.other,
+                  '$type ${ack.status} ${ack.reasonCode ?? ''}',
+                );
+              }
+            }
+          : null,
+      cancelWorkFn:
+          ref.read(rs.conversationTransportProvider)
+              is rs.ReevWsConversationTransport
+          ? (workId) async {
+              final t =
+                  ref.read(rs.conversationTransportProvider)
+                      as rs.ReevWsConversationTransport;
+              final ack = await t.sendCommand(
+                type: 'cancelBackgroundWork',
+                sessionId: id,
+                payload: {'workId': workId},
+                commandId: rs.newCommandId(),
+              );
+              if (!ack.isAdmitted && ack.status != 'noop') {
+                throw rs.TransportError(
+                  rs.TransportErrorKind.other,
+                  'cancelBackgroundWork ${ack.status} ${ack.reasonCode ?? ''}',
+                );
+              }
+            }
+          : null,
+      modeCommandFn:
+          ref.read(rs.conversationTransportProvider)
+              is rs.ReevWsConversationTransport
+          ? (modeId, baseRevision) async {
+              final t =
+                  ref.read(rs.conversationTransportProvider)
+                      as rs.ReevWsConversationTransport;
+              final ack = await t.sendCommand(
+                type: 'switchCollaborationMode',
+                sessionId: id,
+                payload: {'mode': modeId},
+                baseRevision: baseRevision,
+                commandId: rs.newCommandId(),
+              );
+              if (!ack.isAdmitted && ack.status != 'noop') {
+                throw rs.TransportError(
+                  rs.TransportErrorKind.other,
+                  'switchCollaborationMode ${ack.status} ${ack.reasonCode ?? ''}',
+                );
+              }
+            }
+          : null,
+      hookGateEnabled: ref.read(hookReviewGateProvider),
+      // Crash-recovery ledger: ids of commands sent but never confirmed.
+      pendingLedger: ref.read(rs.pendingCommandsLedgerProvider),
+    );
+    _sub = ref.listenManual(rs.conversationProvider(id), (_, n) {
+      _c.update(n);
+      _syncFollowupMode(n);
+    }, fireImmediately: true);
+    _reasoningSub = ref.listenManual(showReasoningProvider, (_, _) {
+      _c.refreshView();
+    });
+  }
+
+  /// Original SessionPane followupMode sync effect: when the app setting and
+  /// the projected session mode disagree, re-issue CAS setFollowupMode (once
+  /// per revision, so a stale ack cannot loop).
+  String? _followupSyncKey;
+  void _syncFollowupMode(rs.ConversationState n) {
+    final snap = n.snapshot;
+    if (snap == null) return;
+    final q = snap.rest['queue'];
+    if (q is! Map) return;
+    final projected = q['followupMode'];
+    final desired = ref.read(followupModeProvider);
+    if (projected == desired) return;
+    final rev = snap.revision;
+    if (rev == null) return;
+    final key = '${widget.sessionId}:$desired:$rev';
+    if (_followupSyncKey == key) return;
+    _followupSyncKey = key;
+    pushFollowupMode(ref, sessionId: widget.sessionId);
+  }
+
+  @override
+  void dispose() {
+    final active = _activeSession;
+    final id = widget.sessionId;
+    if (!widget.embedded && active != null) {
+      // Clearing here throws "modify a provider while building": dispose runs
+      // inside the build/layout phase. Defer to post-frame, mirroring the
+      // post-frame set in initState; the identity check stays inside the
+      // callback so a newer session screen keeps its claim.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        // The provider container can be torn down before this frame runs
+        // (test teardown disposes it right after the widget), and touching a
+        // disposed StateController throws. Guard on mounted, keep the
+        // identity check so a newer session screen keeps its claim.
+        if (active.mounted && active.state == id) active.state = null;
+      });
+    }
+    _sub?.close();
+    _reasoningSub?.close();
+    _c.dispose();
+    super.dispose();
+  }
+
+  /// GenUiHost over the hub gen-ui channel; null until a WS transport is
+  /// connected (tests/fixtures have none, and the pane hides gen-ui cards'
+  /// live shell then).
+  GenUiHost? _genUiHost() {
+    try {
+      final rpc = ref.watch(hostRpcProvider);
+      if (rpc == null) return null;
+      final t = ref.watch(rs.conversationTransportProvider);
+      final events = t is rs.ReevWsConversationTransport
+          ? t.client.events.map((e) => (name: e.name, payload: e.payload))
+          : null;
+      return RpcGenUiHost(
+        rpc: rpc,
+        events: events,
+        workspacePath:
+            ref.read(activeComposerBaseProvider)?.workspace.path ?? '',
+        sessionId: widget.sessionId,
+        canSend: () => _c.state.value.capabilities.canSend,
+        online: () => _c.state.value.connection == ConnectionStatus.online,
+        sendUserMessage: (prompt, source) async {
+          final cmds = ref.read(composerCommandsProvider);
+          // v4 sendText: top-level `source` next to `text`
+          // ({"kind":"genUi","path":...,"title"?}).
+          await cmds.sendText(
+            commandId: cmds.newId(),
+            sessionId: widget.sessionId,
+            text: prompt,
+            source: source,
+          );
+        },
+      );
+    } on UnimplementedError {
+      return null;
+    }
+  }
+
+  /// Opens [id] (an engine childSessionId) in a subagent side tab. Shared by
+  /// the subagent row and by tool cards whose result spawned a child session.
+  void _openChildSession(String id) {
+    if (id.isEmpty) return;
+    // Label the tab with the subagent's own title; a raw childSessionId in
+    // the strip reads like an error.
+    final title = _c.state.value.rows
+            .whereType<SubagentRow>()
+            .where((r) => r.id == id)
+            .map((r) => r.title)
+            .firstOrNull ??
+        id;
+    ref.read(paneTabsProvider.notifier).open(
+        PaneTab('subagent.$id', PaneTabKind.subagent, title, sessionId: id));
+    ref.read(chromeProvider.notifier).openSidePane();
+  }
+
+  Widget? _row(BuildContext context, ConversationRow row, Widget def) {
+    final raw = _c.rawRow(row.id);
+    if (raw == null) return null;
+    return ReevConversationRowView(
+      row: raw,
+      // Render-level gate too: a reasoning row that survives the
+      // controller filter still respects the setting (default off).
+      showReasoning: ref.read(showReasoningProvider),
+      onEditUserInput: widget.readOnly || _c.editUserQueryFn == null
+          ? null
+          : (rowId) => _editUserMessage(context, '$rowId'),
+      onForkAssistant: widget.readOnly || _c.forkAssistantFn == null
+          ? null
+          : (rowId) => _forkAssistant(context, '$rowId'),
+      onSpeakAssistant: widget.readOnly
+          ? null
+          : (rowId, text) => ref
+              .read(speakingReplyProvider.notifier)
+              .toggle(widget.sessionId, rowId, text),
+      speakingRowId: () {
+        final s = ref.read(speakingReplyProvider);
+        return s?.sessionId == widget.sessionId ? s!.rowId : null;
+      }(),
+      toolRenderer: (ctx, v) {
+        final call = tc.ToolCallRow.fromJson(Map<String, Object?>.from(raw));
+        final tctx = tc.ToolContext(
+          workspacePath:
+              ref.read(activeComposerBaseProvider)?.workspace.path ?? '',
+          l10n: tc.ToolStrings(Localizations.localeOf(ctx).languageCode),
+          // Read-only child panes: no card action may reach into the session.
+          readOnly: widget.readOnly,
+          // A child-session card opens the engine's childSessionId in a side
+          // tab, the same route a subagent row takes (reference
+          // SubagentSessionSidePane). Null in read-only panes.
+          openChildSession: widget.readOnly ? null : _openChildSession,
+        );
+        final spec = _tools.build(call, tctx);
+        // Plan / exit-plan cards use the original switch-mode card; "View
+        // full plan" opens the plan-detail side-pane tab (original
+        // PlanDetailSidePane).
+        if (tc.familyOf(call.toolName) == tc.ToolFamily.planGuidance) {
+          final md = spec.bodyText?.isNotEmpty == true
+              ? spec.bodyText!
+              : spec.primaryText;
+          if (md.isNotEmpty) {
+            return tc.PlanCard(
+              key: ValueKey('tool.${row.id}'),
+              markdown: md,
+              l10n: tctx.l10n,
+              // Read-only: the plan card keeps its body and its copy button
+              // and loses the action that opens a detail tab.
+              onOpenDetail: widget.readOnly ? null : () {
+                ref
+                    .read(paneTabsProvider.notifier)
+                    .open(
+                      PaneTab(
+                        'plan.${row.id}',
+                        PaneTabKind.plan,
+                        tctx.l10n.t('plan'),
+                        sessionId: widget.sessionId,
+                        toolCallId: row.id,
+                        initialMarkdown: md,
+                      ),
+                    );
+                ref.read(chromeProvider.notifier).openSidePane();
+              },
+            );
+          }
+        }
+        return tc.ToolCard(
+          key: ValueKey('tool.${row.id}'),
+          id: row.id,
+          spec: spec,
+          store: _toolOpen,
+        );
+      },
+      assistantTextBuilder: (ctx, md, streaming) =>
+          MarkdownView(text: md, streaming: streaming, context: _md),
+    );
+  }
+
+  Widget _composer(BuildContext context, ComposerSlot slot) {
+    // Read-only: no composer widget at all. A disabled one still says "you
+    // could type here if only", which is the dead control we keep rejecting.
+    if (widget.readOnly) return const SizedBox.shrink();
+    final ask = _c.userInput;
+    if (ask != null && ask.kind == rs.InteractionKind.userInput) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+        child: UserInputCard(
+          key: ValueKey(ask.interactionId),
+          interaction: ask,
+          onAnswer: (a) async => _c.resolveUserInputFn?.call(
+            ask,
+            a.action,
+            content: a.content,
+            optionId: a.optionId,
+            freeText: a.freeText,
+          ),
+        ),
+      );
+    }
+    final base = ref.watch(activeComposerBaseProvider);
+    if (base == null) return const SizedBox.shrink();
+    return Column(mainAxisSize: MainAxisSize.min, children: [
+      const NoModelBanner(),
+      _composerBody(context, slot, base),
+    ]);
+  }
+
+  Widget _composerBody(BuildContext context, ComposerSlot slot,
+      dynamic base) {
+    return Padding(
+      // Old-app geometry (spec): box margin 7.5 left, 21.7 right. Bottom:
+      // the box floats 26.4pt above the screen edge (video: box bottom at
+      // 822px of 850, x 0.9424).
+      padding: const EdgeInsetsDirectional.fromSTEB(7.5, 4, 21.7, 26.4),
+      child: ReevComposerView(
+        cardStyle: conversationComposerCardStyle(context),
+        composerKey: ComposerKey(base.workspace, base.scope, widget.sessionId),
+        labels: composerLabels(context.r, hint: ComposerHintKind.followUp),
+        onAttach: () => pickComposerAttachment(context, ref,
+            ComposerKey(base.workspace, base.scope, widget.sessionId)),
+        onClientAction: (a) => handleClientAction(a),
+        onManageModels: () => openModelSetup(context),
+        // Levels saved in the model editor land in the live registry catalog;
+        // re-read it when the menu opens so no restart is needed.
+        onModelMenuOpened: () =>
+            ref.invalidate(registryModelCatalogProvider),
+        accessControl: AccessModeDropdown(
+          key: const Key('access-mode'),
+          current: slot.state.mode,
+          twopAvailable: ref.watch(twopAvailableProvider),
+          onSelected: (m) => _onModeSelected(context, slot.controller, m),
+          tooltip: PaneStrings.of(context).t('mode'),
+          child: AccessModeTrigger(
+            semanticLabel: PaneStrings.of(context).t('mode'),
+            shieldColor: conversationShieldColor(context),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// The local choice is optimistic; a rejected command (e.g. a hub that has
+  /// not implemented switchCollaborationMode yet) surfaces as a toast, never
+  /// an unhandled async error.
+  void _onModeSelected(
+    BuildContext context,
+    SessionPaneController controller,
+    ApprovalMode m,
+  ) {
+    controller.setMode(m).catchError((Object e) {
+      if (context.mounted) {
+        ReevToaster.show(
+          context,
+          message: hubErrorText(context, e,
+              fallback: context.r.cmdNotSupportedYet),
+          kind: ReevToastKind.warning,
+        );
+      }
+    });
+  }
+
+  /// User-row edit (editUserQuery). The original opens an inline editor with
+  /// attachments/quotes; on the phone shell this is a pre-filled dialog
+  /// (icon-approximation flag). CAS rejection surfaces as a toast.
+  Future<void> _editUserMessage(BuildContext context, String rowId) async {
+    final raw = _c.rawRow(rowId);
+    if (raw == null) return;
+    final r = context.r;
+    final initial = '${raw['text'] ?? ''}';
+    final controller = TextEditingController(text: initial);
+    try {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogCtx) {
+        var busy = false;
+        return StatefulBuilder(
+          builder: (ctx, setState) {
+            Future<void> confirm() async {
+              final v = controller.text.trim();
+              if (busy || v.isEmpty || v == initial.trim()) {
+                Navigator.of(ctx).pop();
+                return;
+              }
+              setState(() => busy = true);
+              try {
+                await _c.editUser(rowId, v);
+                if (ctx.mounted) Navigator.of(ctx).pop();
+              } catch (e) {
+                if (ctx.mounted) {
+                  setState(() => busy = false);
+                  ReevToaster.show(
+                    ctx,
+                    message: hubErrorText(ctx, e,
+                        fallback: r.cmdNotSupportedYet),
+                    kind: ReevToastKind.warning,
+                  );
+                }
+              }
+            }
+
+            return AlertDialog(
+              backgroundColor: ctx.colors.menu,
+              title: Text(r.chatMessageEdit, style: ctx.typography.lg),
+              content: ReevTextField(
+                controller: controller,
+                maxLines: null,
+                onSubmitted: (_) => confirm(),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: busy ? null : () => Navigator.of(ctx).pop(),
+                  child: Text(r.commonCancel),
+                ),
+                FilledButton(
+                  onPressed: busy ? null : () => confirm(),
+                  child: Text(r.commonSave),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    } finally {
+      controller.dispose();
+    }
+  }
+
+  /// "Reev" with no active workspace, else project name, else folder label.
+  String _headerTitle() {
+    // Old app: the header shows the session's own title; fall back to the
+    // workspace/project label while it is still untitled.
+    final base0 = ref.watch(activeComposerBaseProvider);
+    if (base0 != null) {
+      try {
+        for (final s
+            in ref.watch(rs.sessionsIndexProvider(base0.workspace)).ordered) {
+          if ('${s['sessionId']}' == widget.sessionId) {
+            final t = sanitizeSessionTitle('${s['title'] ?? ''}').trim();
+            if (t.isNotEmpty) return t;
+          }
+        }
+      } on UnimplementedError {
+        // Sessions transport not wired (bare harness): use the label below.
+      }
+    }
+    final id = ref.watch(activeWorkspaceIdProvider);
+    if (id == null) return 'Reev';
+    final ws = ref
+        .watch(workspaceEntriesProvider)
+        .where((w) => w.workspaceKey == id)
+        .firstOrNull;
+    if (ws == null) return 'Reev';
+    final picked = ref.watch(activeComposerBaseProvider)?.workspace.path;
+    if (picked != null && picked.isNotEmpty && picked != ws.workspacePath) {
+      final leaf = picked.split('/').where((x) => x.isNotEmpty).lastOrNull;
+      if (leaf != null) return leaf;
+    }
+    for (final p in ref.watch(projectEntriesProvider)) {
+      if (p.roots.any((r) => r.rootPath == ws.workspacePath)) return p.name;
+    }
+    return ws.label;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final chrome = ref.read(chromeProvider.notifier);
+    ref.watch(speakingReplyProvider);
+    _c.headerTitle = _headerTitle();
+    if (!widget.embedded) {
+      final real = ref.watch(rs.sessionIdAliasesProvider
+          .select((m) => m[widget.sessionId]));
+      if (real != null && real != widget.sessionId) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) context.go(Routes.session(real));
+        });
+      }
+    }
+    // Pending session model switch (overlay49): show it above the pane with
+    // a cancel affordance until model.switchApplied lands.
+    final ms = ref.watch(modelSwitchProvider(widget.sessionId));
+    final pane = _pane(context, chrome);
+    if (ms.pending == null) return pane;
+    return Column(children: [
+      ReevBanner(
+        kind: ReevBannerKind.info,
+        message:
+            '${context.r.chatToolbarModelSwitchStageSettingModel} ${ms.pending}',
+        action: TextButton(
+          onPressed: () => ref
+              .read(modelSwitchProvider(widget.sessionId).notifier)
+              .cancelPending(),
+          child: Text(context.r.screensCancel),
+        ),
+      ),
+      Expanded(child: pane),
+    ]);
+  }
+
+  /// Last completed assistant answer, only while nothing is streaming and the
+  /// engine has not said the session is at its top tier.
+  String? _retryStrongerRowId(SessionPaneState st) {
+    if (widget.embedded || !st.capabilities.canSend) return null;
+    String? last;
+    for (final r in st.rows) {
+      if (r is AssistantTextRow) {
+        if (r.streaming) return null;
+        if (r.timeLabel != null) last = r.id;
+      }
+    }
+    if (last == null) return null;
+    final ok = ref.read(retryStrongerVerifiedRowProvider(widget.sessionId));
+    if (ok != last) {
+      _probeTier(last);
+      return null;
+    }
+    return last;
+  }
+
+  String? _probing;
+  void _probeTier(String rowId) {
+    if (_probing == rowId) return;
+    _probing = rowId;
+    nextTierAvailable(ref.read(hostRpcProvider), widget.sessionId).then((v) {
+      if (!mounted || _probing != rowId) return;
+      if (v) {
+        ref.read(retryStrongerVerifiedRowProvider(widget.sessionId).notifier)
+            .state = rowId;
+      }
+    });
+  }
+
+  /// forkAssistant: switches to the child session in place when the ack carries result.type == 'forkAssistant'.
+  Future<void> _forkAssistant(BuildContext context, String rowId) async {
+    try {
+      final child = await _c.forkAssistant(rowId);
+      if (child != null && mounted) {
+        // ignore: use_build_context_synchronously
+        context.go(Routes.session(child));
+      }
+    } catch (e) {
+      if (!mounted) return;
+      // ignore: use_build_context_synchronously
+      ReevToaster.show(context,
+          message: hubErrorText(context, e, fallback: context.r.cmdNotSupportedYet),
+          kind: ReevToastKind.warning);
+    }
+  }
+
+  Future<void> _retryStronger(BuildContext context, String rowId) async {
+    final raw = _c.rawRow(rowId);
+    final res = await retryStronger(
+      ref.read(hostRpcProvider),
+      sessionId: widget.sessionId,
+      retriedTurnId: raw == null ? null : '${raw['turnId'] ?? ''}',
+    );
+    if (!mounted) return;
+    switch (res.status) {
+      case RetryStrongerStatus.accepted:
+        break;
+      case RetryStrongerStatus.alreadyTopTier:
+        ref.read(retryStrongerVerifiedRowProvider(widget.sessionId).notifier)
+            .state = null;
+      case RetryStrongerStatus.unavailable:
+      case RetryStrongerStatus.failed:
+        // ignore: use_build_context_synchronously
+        ReevToaster.show(context,
+            message: hubErrorText(context, 'fault.service.unavailable'),
+            kind: ReevToastKind.warning);
+    }
+  }
+
+  /// Reference ConversationStatusPanel, mounted above the composer dock.
+  /// In-flow, never floating: the reference floats it at the pane's top edge,
+  /// which in a single-column phone layout would draw over the timeline.
+  /// Sections tonight: working/idle, goal, queued count, background works.
+  /// File changes are absent: their source is the workspace git state, which
+  /// this route does not carry (the reference reads gitWorktreeChangeSummary,
+  /// not the conversation snapshot), and a guessed summary is worse than none.
+  Widget? _statusPanel(BuildContext context, SessionPaneState st) {
+    // Banners win: a rate-limit warning and a paused queue are things the user
+    // must act on; the status card is context, so it yields the whole panel
+    // rather than stacking under them (phone: five blocks left the timeline a
+    // single line).
+    if (st.quotaBanner != null || st.queuePaused) return null;
+    // Reference: `if (!model.hasContent) return null`. Without this every idle
+    // session would carry a permanent "Idle" card above the composer.
+    final hasContent = st.running ||
+        st.goalObjective != null ||
+        st.queued > 0 ||
+        st.tasks.isNotEmpty ||
+        st.backgroundWorks.isNotEmpty;
+    if (!hasContent) return null;
+    return ReevStatusPanel(
+      // Only offer Stop when the transport can actually send the command;
+      // the row additionally requires a running, cancellable work.
+      onCancelWork: _c.cancelWorkFn == null ? null : _c.cancelBackgroundWork,
+      running: st.running,
+      goalObjective: st.goalObjective,
+      goalIteration: st.goalIteration,
+      queued: st.queued,
+      workingSince: _workingSince(st),
+      // Reference ConversationStatusPanel plan section: the todo list lives at
+      // the top of the pane, not only in the header chip.
+      plan: [
+        for (final t in st.tasks)
+          ReevPlanItem(
+            t.id,
+            t.title,
+            switch (t.status) {
+              TaskStatus.done => ReevPlanStatus.completed,
+              TaskStatus.inProgress => ReevPlanStatus.inProgress,
+              TaskStatus.pending => ReevPlanStatus.pending,
+            },
+          ),
+      ],
+      works: [
+        for (final w in st.backgroundWorks)
+          ReevBackgroundWorkItem(
+            workId: w.workId,
+            title: w.title,
+            kind: w.kind,
+            settled: w.settled,
+            total: w.total,
+            cancellable: w.cancellable,
+          ),
+      ],
+    );
+  }
+
+  /// Start of the running turn, for the live working duration: the running
+  /// work group carries `control.activeWorks[0].startedAt` (o125). Null when
+  /// the projection has not said, and then the indicator shows no duration.
+  DateTime? _workingSince(SessionPaneState st) {
+    for (final r in st.rows) {
+      if (r is WorkedForRow && r.running && r.startedAt != null) {
+        return r.startedAt;
+      }
+    }
+    return null;
+  }
+
+  Widget _pane(BuildContext context, ChromeNotifier chrome) {
+    return ValueListenableBuilder<SessionPaneState>(
+      valueListenable: _c.state,
+      builder: (context, st, _) => _paneBody(context, chrome, st),
+    );
+  }
+
+  Widget _paneBody(
+      BuildContext context, ChromeNotifier chrome, SessionPaneState st) {
+    ref.watch(retryStrongerVerifiedRowProvider(widget.sessionId));
+    return SessionPane(
+      controller: _c,
+      genUiHost: _genUiHost(),
+      genUiWorkspacePath:
+          ref.read(activeComposerBaseProvider)?.workspace.path ?? '',
+      genUiSessionId: widget.sessionId,
+      rowBuilder: _row,
+      composerBuilder: _composer,
+      statusPanelBuilder: _statusPanel,
+      // A command sent but never confirmed is worse than a dead control when
+      // the user does not know it exists: say so, let them dismiss. No resend
+      // until the payload is persisted (see the morning list). The pane puts
+      // this below the header, inside the conversation area.
+      topNoticeBuilder: (ctx, st) => st.pendingRecoveryCount == 0
+          ? null
+          : ReevPendingCommandRecoveryBanner(
+              onDismiss: () => _c.dismissPendingRecovery(),
+            ),
+      embedded: widget.embedded,
+      headerStyle: conversationHeaderStyle(context),
+      markdownBuilder: (ctx, md, streaming) =>
+          MarkdownView(text: md, streaming: streaming, context: _md),
+      host: widget.embedded
+          ? const SessionPaneHost()
+          : SessionPaneHost(
+              onToggleSidebar: chrome.toggleSidebar,
+              // A subagent row's id is the engine's childSessionId; open that
+              // child session in a side tab (reference
+              // SubagentSessionSidePane -> SessionPane(childSessionId)).
+              onOpenSubagent: _openChildSession,
+              onNewTask: () {
+                chrome.closeOverlays();
+                final base = ref.read(activeComposerBaseProvider);
+                if (base != null) {
+                  ref.read(rs.composerDraftProvider(base.scope).notifier).update(
+                      (d) => rs.ComposerDraft(
+                          text: '',
+                          projectId: d.projectId,
+                          taskGroupId: d.taskGroupId,
+                          mode: d.mode,
+                          planEnabled: d.planEnabled,
+                          modelSelection: d.modelSelection));
+                  ref.invalidate(draftSessionProvider);
+                  ref.read(homeDraftResetProvider.notifier).state++;
+                }
+                context.go(Routes.home);
+              },
+              onToggleSidePane: chrome.toggleSidePane,
+              onToggleTerminal: chrome.toggleTerminal,
+              onOpenWorkspace: chrome.openSidePane,
+              onEditUserMessage: _c.editUserQueryFn == null
+                  ? null
+                  : (rowId) => _editUserMessage(context, rowId),
+              onRetryStronger: ref.read(hostRpcProvider) == null
+                  ? null
+                  : (rowId) => _retryStronger(context, rowId),
+              retryStrongerRowId: _retryStrongerRowId(st),
+            ),
+    );
+  }
+}

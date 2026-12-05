@@ -1,0 +1,353 @@
+import 'package:flutter/widgets.dart' show Widget;
+
+import 'rows.dart';
+
+enum TaskStatus { pending, inProgress, done }
+
+class TaskItem {
+  const TaskItem(this.id, this.title, this.status);
+  final String id;
+  final String title;
+  final TaskStatus status;
+}
+
+/// Composer access modes (original GLM set, user ruling 7:34): Plan
+/// (read-only planning, no mutating hooks), Ask before changes (default),
+/// Autonomous (guarded), 2P (read-only remote DB analysis; original shows it
+/// only with a DB profile), Full access (yolo). Hooks follow the mode; no
+/// review gate. Order matches the rendered reference mode menu.
+enum ApprovalMode { plan, normal, guarded, twop, yolo }
+
+/// Computed once (decomposition risk 3): runtimeReady && !readOnly && ...
+class SessionCapabilities {
+  const SessionCapabilities({
+    this.runtimeReady = true,
+    this.readOnly = false,
+    this.canStop = false,
+  });
+  final bool runtimeReady;
+  final bool readOnly;
+  final bool canStop;
+  bool get canSend => runtimeReady && !readOnly;
+}
+
+/// Workspace hooks pending review (original: soft-gate banner, D4).
+class SessionHookAdmission {
+  const SessionHookAdmission({
+    required this.pendingCount,
+    required this.bundleDigest,
+    this.workspaceIdentity,
+  });
+  final int pendingCount;
+  final String bundleDigest;
+  final String? workspaceIdentity;
+}
+
+class SessionBanner {
+  const SessionBanner(this.id, this.message,
+      {this.actionLabel,
+      this.isError = false,
+      this.details,
+      this.retryable = false,
+      this.dismissible = true,
+      this.iconDismiss = false,
+      this.modelConfig = false,
+      this.modelActionLabel});
+
+  /// Raw error detail (trace id, provider message). Shown behind a Copy
+  /// details action; never rendered inline.
+  final String? details;
+
+  /// Error banner shows a Retry action that calls [SessionPaneController.retry].
+  final bool retryable;
+  final bool isError;
+  final String id;
+  final String message;
+  final String? actionLabel;
+
+  /// Engine payload banners (session.updated detail.banner): when false, no
+  /// dismiss affordance renders at all.
+  final bool dismissible;
+
+  /// Engine payload banners dismiss via ReevBanner's end-edge close button
+  /// (onDismiss + localized tooltip) instead of the action-row label.
+  final bool iconDismiss;
+
+  /// The banner is the engine's model-config error (its saved model is not
+  /// usable): the user's fix is to pick another model, so the banner carries
+  /// an action that opens the model picker instead of only Dismiss.
+  final bool modelConfig;
+
+  /// Label for that action, from the host's own l10n ("Choose model"); the
+  /// pane's short fallback is used when a host passes nothing.
+  final String? modelActionLabel;
+}
+
+/// One choice in the permission dock (original: 5 numbered options).
+class PermissionOption {
+  const PermissionOption(this.id, this.label,
+      {this.description,
+      this.freeText = false,
+      this.destructive = false,
+      this.elevated = false,
+      this.enabled = true,
+      this.kind});
+
+  /// False greys the option out (the host gates it, e.g. Allow while a
+  /// workflow settings pick is still unavailable). Deny/custom stay enabled.
+  final bool enabled;
+
+  /// Broad risky grant (Full access): drawn as an elevated warning tile.
+  final bool elevated;
+
+  /// Styled as a rejection (red when selected).
+  final bool destructive;
+  final String id;
+  final String label;
+  final String? description;
+
+  /// Selecting this option shows a text field ("Tell the model what to do
+  /// instead...") and the typed text is sent with the answer.
+  final bool freeText;
+
+  /// Wire option kind (`allowOnce`, `allowAlways`, `rejectOnce`,
+  /// `rejectAlways`, `custom`). The engine's own label is display text; the
+  /// kind is the only reliable way to tell a rejection from an extra grant,
+  /// and the reference orders and styles the list by it.
+  final String? kind;
+}
+
+enum PermissionRisk { low, medium, high }
+
+class PermissionPrompt {
+  const PermissionPrompt(this.id,
+      {required this.subject,
+      this.detail,
+      required this.options,
+      this.risk = PermissionRisk.medium,
+      this.command,
+      this.header});
+
+  /// Host-built content shown above the dock options (the workflow
+  /// confirmation block). The dock keeps owning the option row.
+  final Widget? header;
+  final PermissionRisk risk;
+
+  /// Optional shell command shown in the design-system dock (always LTR).
+  final String? command;
+  final String id;
+
+  /// e.g. the file name. [detail] is the dim directory / diff counts text.
+  final String subject;
+  final String? detail;
+  final List<PermissionOption> options;
+}
+
+
+/// One choice of an ask-user question.
+class QuestionOption {
+  const QuestionOption(this.id, this.label,
+      {this.description, this.recommended = false});
+  final bool recommended;
+  final String id;
+  final String label;
+  final String? description;
+}
+
+/// One question: single or multi select, optional free-text "Other".
+class QuestionItem {
+  const QuestionItem(this.id, this.question,
+      {this.header,
+      required this.options,
+      this.multiSelect = false,
+      this.allowOther = true});
+  final String id;
+  final String question;
+
+  /// Short label above the question (e.g. "Auth method").
+  final String? header;
+  final List<QuestionOption> options;
+  final bool multiSelect;
+  final bool allowOther;
+}
+
+/// A pending ask-user questionnaire, docked in the composer slot.
+class QuestionPrompt {
+  const QuestionPrompt(this.id, {required this.items});
+  final String id;
+  final List<QuestionItem> items;
+}
+
+/// The user's answer to one [QuestionItem].
+class QuestionAnswer {
+  const QuestionAnswer(this.itemId, this.selected, {this.otherText});
+  final String itemId;
+  final List<String> selected;
+  final String? otherText;
+}
+
+
+/// Link to the relay. Offline/reconnecting drive the connection bar.
+enum ConnectionStatus { online, reconnecting, offline }
+
+/// Provider retry in flight (original: chat.apiRetryStatus, attempt of max).
+class ApiRetryInfo {
+  const ApiRetryInfo(this.attempt, this.maxRetries);
+  final int attempt;
+  final int maxRetries;
+}
+
+/// One running background work, as the status panel shows it.
+///
+/// Read-only: no tap target, no cancel (the ws client has no
+/// `cancelBackgroundWork`). [workId] is the join key against the session's
+/// `workflowRuns` projection (`workId` ≡ `runId` in the v4 protocol).
+class BackgroundWorkItem {
+  const BackgroundWorkItem(this.workId, this.title,
+      {this.kind, this.settled, this.total, this.cancellable = false});
+  final String workId;
+  final String title;
+  final String? kind;
+  final int? settled;
+  final int? total;
+
+  /// Running and cancellable per the wire (`cancellable !== false`).
+  final bool cancellable;
+}
+
+class SessionPaneState {
+  const SessionPaneState({
+    this.connection = ConnectionStatus.online,
+    this.apiRetry,
+    this.title = '',
+    this.rows = const [],
+    this.tasks = const [],
+    this.capabilities = const SessionCapabilities(),
+    this.mode = ApprovalMode.normal,
+    this.banners = const [],
+    this.connecting = false,
+    this.hasOlder = false,
+    this.modelLabel,
+    this.contextUsage,
+    this.permission,
+    this.hookAdmission,
+    this.pendingRecoveryCount = 0,
+    this.subscriptionError,
+    this.question,
+    this.queuePaused = false,
+    this.quotaBanner,
+    this.running = false,
+    this.goalObjective,
+    this.goalIteration,
+    this.queued = 0,
+    this.backgroundWorks = const [],
+  });
+  final ConnectionStatus connection;
+  final ApiRetryInfo? apiRetry;
+  final String title;
+  final List<ConversationRow> rows;
+  final List<TaskItem> tasks;
+  final SessionCapabilities capabilities;
+  final ApprovalMode mode;
+  final List<SessionBanner> banners;
+  final bool connecting;
+  final bool hasOlder;
+
+  /// Model button label in the composer toolbar (null hides it).
+  final String? modelLabel;
+
+  /// 0..1 context window usage ring (null hides it).
+  final double? contextUsage;
+  final PermissionPrompt? permission;
+  /// Queue autoDrain == false: paused banner with a Resume action above the
+  /// composer (original ConversationQueuePanel paused banner).
+  final bool queuePaused;
+
+  /// Original ConversationQuotaBanner: low-quota / provider-limit card above
+  /// the composer. Null hides it. The host pre-resolves [message] (l10n) and
+  /// decides the optional action; dismissal is renderer-local per
+  /// [dismissKey] (original: sessionQuotaBannerDismissalStore).
+  final QuotaBannerInfo? quotaBanner;
+  /// Non-null while the snapshot reports workspace hooks awaiting review and
+  /// the host has not dismissed the banner for this session + bundle digest.
+  final SessionHookAdmission? hookAdmission;
+
+  /// Commands the persisted ledger has no proof about: sent, never confirmed,
+  /// and absent from this snapshot. Drives the recovery banner.
+  final int pendingRecoveryCount;
+
+  /// Terminal subscription failure (reference SessionSubscriptionErrorPanel):
+  /// the pane replaces the timeline with the error and a reconnect action.
+  /// Null means the subscription is fine; a transient outage stays on the
+  /// connection bar instead.
+  final String? subscriptionError;
+
+  /// Pending ask-user questionnaire, docked in the composer slot.
+  final QuestionPrompt? question;
+
+  /// A turn is in flight (wire `control.canStop`). Drives the status panel's
+  /// working/idle line only; it is not a send-capability signal.
+  final bool running;
+
+  /// `snapshot.goal.objective` / `.iteration` (v4 GoalState). Null hides the
+  /// goal line. The panel is read-only: no pause/resume, since our ws client
+  /// has no goal command.
+  final String? goalObjective;
+  final int? goalIteration;
+
+  /// Queued (not yet sent) inputs. The queue panel already renders the cards;
+  /// the status panel shows the bare count, like the reference's `+N`.
+  final int queued;
+
+  /// Running background works for the status panel. Empty hides the section.
+  final List<BackgroundWorkItem> backgroundWorks;
+}
+
+/// A chip attached to the composer (file, mention, image). Rendered in a strip
+/// next to the text field, never inside it, so IME composition is untouched.
+class ComposerChip {
+  const ComposerChip(this.id, this.label,
+      {this.kind = 'file',
+      this.uploading = false,
+      this.failed = false,
+      this.description,
+      this.value,
+      this.markdown});
+
+  /// Second line in the suggestion list (path, skill summary).
+  final String? description;
+  final String id;
+  final String label;
+
+  /// 'file' | 'directory' | 'image' | 'skill' | 'command' | 'session' |
+  /// 'subagent' | 'plugin' | 'whiteboard' | 'attachment'.
+  final String kind;
+
+  /// Canonical value of a picked mention (path, slug, session id, plugin id).
+  final String? value;
+
+  /// Canonical markdown carrier written on send (buildMentionMarkdown).
+  final String? markdown;
+
+  /// Attachment still uploading: send is held until it finishes.
+  final bool uploading;
+
+  /// Upload failed: strip shows an error chip; tap retries, x removes.
+  final bool failed;
+}
+
+/// Quota banner content (original SessionQuotaBannerState, pre-resolved).
+class QuotaBannerInfo {
+  const QuotaBannerInfo({
+    required this.message,
+    required this.dismissKey,
+    this.actionLabel,
+    this.dismissible = true,
+  });
+  final String message;
+
+  /// Stable key for renderer-local dismissal (session + bucket/reminder).
+  final String dismissKey;
+  final String? actionLabel;
+  final bool dismissible;
+}

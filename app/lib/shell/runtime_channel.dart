@@ -1,0 +1,168 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+
+/// Dart client for the Kotlin foreground-service plugin (`reev/runtime`).
+/// The FGS owns the hub on Android; the endpoint {port, token} only travels
+/// over this in-process channel. Never log or persist the token.
+class ReevRuntimeEndpoint {
+  const ReevRuntimeEndpoint(this.port, this.token);
+  final int port;
+  final String token;
+  Uri get wsUri => Uri.parse('ws://127.0.0.1:$port');
+}
+
+enum ReevNotifyKind { approval, done }
+
+class RuntimeStartState {
+  const RuntimeStartState(this.state, this.error);
+  final String state;
+  final String? error;
+}
+
+class RuntimeStartResult {
+  const RuntimeStartResult(this.endpoint, this.error);
+  final ReevRuntimeEndpoint? endpoint;
+  final String? error;
+}
+
+class ReevRuntimeChannel {
+  ReevRuntimeChannel([MethodChannel? ch])
+      : _ch = ch ?? const MethodChannel('reev/runtime');
+  final MethodChannel _ch;
+
+  Future<void> start() => _ch.invokeMethod<void>('start');
+  Future<void> stop() => _ch.invokeMethod<void>('stop');
+
+  Future<ReevRuntimeEndpoint?> endpoint() async {
+    final m = await _ch.invokeMapMethod<String, Object?>('endpoint');
+    if (m == null) return null;
+    final port = m['port'];
+    final token = m['token'];
+    if (port is! int || token is! String || token.isEmpty) return null;
+    return ReevRuntimeEndpoint(port, token);
+  }
+
+  /// Native hub state: starting | ready | failed | crashed (+ why). A missing
+  /// plugin reads as ready (tests, desktop); a platform error as failed.
+  Future<RuntimeStartState> startState() async {
+    try {
+      final m = await _ch.invokeMapMethod<String, Object?>('startState');
+      return RuntimeStartState('${m?['state'] ?? 'starting'}', m?['error'] as String?);
+    } on MissingPluginException {
+      return const RuntimeStartState('ready', null);
+    } on PlatformException catch (e) {
+      return RuntimeStartState('failed', '${e.code}: ${e.message}');
+    }
+  }
+
+  /// Stops the hub and deletes the app's local data (all of filesDir except
+  /// reev_prefs.json, and the cache). True when everything was removed.
+  Future<bool> resetLocalState() async =>
+      await _ch.invokeMethod<bool>('resetLocalState') ?? false;
+
+  /// Starts the service and waits for RUNTIME_READY (endpoint non-null).
+  /// The result carries either the endpoint or WHY there is none: the native
+  /// failure the service recorded, a START_FAILED platform error, or a timeout.
+  Future<RuntimeStartResult> startAndWaitResult({
+    Duration timeout = const Duration(seconds: 20),
+    Duration poll = const Duration(milliseconds: 150),
+  }) async {
+    try {
+      await start();
+      final end = DateTime.now().add(timeout);
+      var tick = 0;
+      while (DateTime.now().isBefore(end)) {
+        final e = await endpoint();
+        if (e != null) return RuntimeStartResult(e, null);
+        // Fail fast on a recorded native failure (about every 0.5 s of polling).
+        if (tick++ % 3 == 0) {
+          final st = await startState();
+          if (st.state == 'failed') {
+            return RuntimeStartResult(null, st.error ?? 'hub start failed');
+          }
+        }
+        await Future<void>.delayed(poll);
+      }
+      final st = await startState();
+      return RuntimeStartResult(
+          null,
+          st.state == 'failed'
+              ? (st.error ?? 'hub start failed')
+              : 'hub did not become ready within ${timeout.inSeconds}s');
+    } on PlatformException catch (e) {
+      return RuntimeStartResult(null, '${e.code}: ${e.message}');
+    } on MissingPluginException {
+      return const RuntimeStartResult(null, 'runtime plugin missing');
+    }
+  }
+
+  /// Null on any failure (see [startAndWaitResult] for the reason).
+  Future<ReevRuntimeEndpoint?> startAndWait({
+    Duration timeout = const Duration(seconds: 20),
+    Duration poll = const Duration(milliseconds: 150),
+  }) async =>
+      (await startAndWaitResult(timeout: timeout, poll: poll)).endpoint;
+
+  Future<void> setSecure(bool on) =>
+      _ch.invokeMethod<void>('setSecure', {'on': on});
+
+  /// Generic, localized text only. No command text, URLs or secrets.
+  Future<void> notify(ReevNotifyKind kind,
+          {required int id, required String title, required String text}) =>
+      _ch.invokeMethod<void>('notify', {
+        'kind': kind.name,
+        'id': id,
+        'title': title,
+        'text': text,
+      });
+
+  Future<bool> notificationsPermission() async =>
+      await _ch.invokeMethod<bool>('notificationsPermission') ?? false;
+  Future<bool> requestNotificationsPermission() async =>
+      await _ch.invokeMethod<bool>('requestNotificationsPermission') ?? false;
+
+  /// All-files access (MANAGE_EXTERNAL_STORAGE). Without the plugin (tests,
+  /// desktop) there is nothing to ask for, so it reads as granted.
+  Future<bool> hasAllFilesAccess() async {
+    try {
+      return await _ch.invokeMethod<bool>('hasAllFilesAccess') ?? false;
+    } on MissingPluginException {
+      return true;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Opens the system grant screen; returns the state at call time. Re-check
+  /// [hasAllFilesAccess] when the app resumes.
+  Future<bool> requestAllFilesAccess() async {
+    try {
+      return await _ch.invokeMethod<bool>('requestAllFilesAccess') ?? false;
+    } on MissingPluginException {
+      return true;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Hands one file to another app (chooser, content:// URI with a read
+  /// grant). False when nothing can open it. Without the plugin: false.
+  Future<bool> openExternal(String path) async {
+    try {
+      return await _ch.invokeMethod<bool>('openExternal', {'path': path}) ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// System folder picker. Null = cancelled. Throws [PlatformException]
+  /// (UNSUPPORTED_FOLDER, BUSY, NO_ACTIVITY) or [MissingPluginException].
+  Future<String?> pickFolder() async {
+    final m = await _ch.invokeMapMethod<String, Object?>('pickFolder');
+    final p = m?['path'];
+    return p is String && p.isNotEmpty ? p : null;
+  }
+}

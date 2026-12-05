@@ -1,0 +1,883 @@
+import 'dart:typed_data';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:reev_design/reev_design.dart';
+import 'package:reev_file_explorer/reev_file_explorer.dart';
+
+import '../screens/git_screen.dart';
+import '../screens/session_screen.dart';
+import '../screens/active_composer_base.dart';
+import 'browser_pane.dart';
+import 'plugins/plugin_pane_host.dart';
+import 'plan_pane.dart';
+import 'package:reev_state/reev_state.dart' as rs;
+import 'app_state.dart';
+import 'host_services.dart';
+import 'media_preview_host.dart';
+import 'hub_error_text.dart';
+import 'all_files_access.dart';
+import 'files_ops.dart';
+import 'file_image_preview.dart';
+import 'doc_preview_host.dart';
+import 'runtime_channel.dart';
+import 'package:reev_doc_preview/reev_doc_preview.dart' show DocumentPreviewPane;
+import 'host_watcher.dart';
+import 'terminal_view.dart';
+import 'services.dart';
+import 'side_pane_drawer.dart';
+import 'package:reev_screens/reev_screens.dart';
+
+import '../l10n/app_localization.dart';
+import '../l10n/package_strings.dart';
+import 'slots.dart';
+
+/// Kinds of tab the app can host in the side pane today. The original also
+/// has browser, browser-permissions, treemapping, whiteboard, model
+/// trajectory, plugin market, developer tools, web view, browser-use,
+/// bash output, subagent, selection chat, plan detail, plugin UI and
+/// workflow tabs: those open a labelled placeholder until their tracks land.
+enum PaneTabKind { files, review, terminal, diff, browser, plan, selectionChat, subagent, plugin, other }
+
+class PaneTab {
+  const PaneTab(this.id, this.kind, this.title,
+      {this.path, this.sessionId, this.toolCallId, this.initialMarkdown});
+  final String id;
+  final PaneTabKind kind;
+  final String title;
+  final String? path;
+
+  /// Plan-detail tabs: the owning conversation and its plan tool call
+  /// (original PlanDetailSidePaneTab). [initialMarkdown] is the fallback
+  /// shown until the live snapshot resolves.
+  final String? sessionId;
+  final String? toolCallId;
+  final String? initialMarkdown;
+
+  SidePaneTab toStrip() => SidePaneTab(
+        id: id,
+        type: switch (kind) {
+          PaneTabKind.files => SidePaneTabType.fileManager,
+          PaneTabKind.review => SidePaneTabType.git,
+          PaneTabKind.diff => SidePaneTabType.diff,
+          // The untitled "other" tab is the new-tab picker: strip label and
+          // icon come from the new-tab fallback, never the code-viewer one.
+          PaneTabKind.other => title.isEmpty
+              ? SidePaneTabType.newTab
+              : SidePaneTabType.other,
+          _ => SidePaneTabType.other,
+        },
+        title: title,
+        icon: switch (kind) {
+          PaneTabKind.terminal => Icons.terminal,
+          PaneTabKind.browser => Icons.language,
+          _ => null,
+        },
+        sourcePath: path,
+      );
+}
+
+class PaneTabsState {
+  const PaneTabsState(
+      {this.tabs = const [PaneTab('files', PaneTabKind.files, '')],
+      this.activeId = 'files',
+      this.closed = const [],
+      this.overview = false});
+  final List<PaneTab> tabs;
+  final String? activeId;
+  final List<PaneTab> closed;
+  final bool overview;
+}
+
+class PaneTabsNotifier extends StateNotifier<PaneTabsState> {
+  PaneTabsNotifier() : super(const PaneTabsState());
+
+  PaneTabsState _s(List<PaneTab> t, String? a,
+          {List<PaneTab>? closed, bool overview = false}) =>
+      PaneTabsState(
+          tabs: t, activeId: a, closed: closed ?? state.closed, overview: overview);
+
+  void open(PaneTab tab) {
+    final has = state.tabs.any((t) => t.id == tab.id);
+    state = _s(has ? state.tabs : [...state.tabs, tab], tab.id,
+        closed: state.closed.where((t) => t.id != tab.id).toList());
+  }
+
+  void activate(String id) => state = _s(state.tabs, id);
+
+  void close(String id) {
+    final i = state.tabs.indexWhere((t) => t.id == id);
+    if (i < 0) return;
+    final t = state.tabs[i];
+    final rest = [...state.tabs]..removeAt(i);
+    final next = state.activeId != id
+        ? state.activeId
+        : rest.isEmpty
+            ? null
+            : rest[(i - 1).clamp(0, rest.length - 1)].id;
+    state = _s(rest, next,
+        closed: [t, ...state.closed.where((c) => c.id != id)].take(10).toList());
+  }
+
+  void closeOthers(String id) {
+    final keep = state.tabs.where((t) => t.id == id).toList();
+    final gone = state.tabs.where((t) => t.id != id);
+    state = _s(keep, id, closed: [...gone, ...state.closed].take(10).toList());
+  }
+
+  void closeAll() => state =
+      _s(const [], null, closed: [...state.tabs, ...state.closed].take(10).toList());
+
+  void add() => open(const PaneTab('new', PaneTabKind.other, ''));
+
+  /// Opens (or focuses) the plugin/MCP-app pane for [scopeId]
+  /// (`tool:<toolCallId>` or `surface:<surfaceId>` per ext delta-30).
+  void openPlugin(String scopeId, String title) =>
+      open(PaneTab(scopeId, PaneTabKind.plugin, title));
+
+  void toggleOverview() => state = PaneTabsState(
+      tabs: state.tabs,
+      activeId: state.activeId,
+      closed: state.closed,
+      overview: !state.overview);
+}
+
+final paneTabsProvider =
+    StateNotifierProvider<PaneTabsNotifier, PaneTabsState>((_) => PaneTabsNotifier());
+
+/// Active workspace path, null when no workspace is active.
+final activeWorkspacePathProvider = Provider<String?>((ref) {
+  // A folder picked in the composer is the active root for the Files panel.
+  final picked = ref.watch(activeComposerBaseProvider)?.workspace.path;
+  if (picked != null && picked.isNotEmpty) return picked;
+  final id = ref.watch(activeWorkspaceIdProvider);
+  if (id == null) return null;
+  return ref
+      .watch(workspaceEntriesProvider)
+      .where((w) => w.workspaceKey == id)
+      .firstOrNull
+      ?.workspacePath;
+});
+
+/// File-tree backend over host/file/readdir + host/git; null (empty state)
+/// until a WS transport and an active workspace both exist.
+final fileTreeSourceProvider = Provider<FileTreeDataSource?>((ref) {
+  final rpc = ref.watch(hostRpcProvider);
+  final ws = ref.watch(activeWorkspacePathProvider);
+  if (rpc == null || ws == null) return null;
+  return RpcFileTreeSource(rpc, ws);
+});
+
+/// Git backend over host/git/*; null until a WS transport is connected.
+final gitServiceProvider = Provider<RpcGitService?>((ref) {
+  final rpc = ref.watch(hostRpcProvider);
+  return rpc == null ? null : RpcGitService(rpc);
+});
+
+/// Side pane content: tab strip + active tab body (original PreviewPane).
+class WorkspaceSidePane extends ConsumerWidget {
+  const WorkspaceSidePane({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final st = ref.watch(paneTabsProvider);
+    final n = ref.read(paneTabsProvider.notifier);
+    final ar = Localizations.localeOf(context).languageCode == 'ar';
+    final strings = explorerStringsOf(context.r);
+    final colors = context.colors;
+    final active = st.tabs.where((t) => t.id == st.activeId).firstOrNull;
+    final r = context.r;
+    final full = ref.watch(paneFullscreenProvider);
+    return Column(children: [
+      // One header row: tab strip + fullscreen + close (44px hit, 32px look).
+      Stack(children: [
+        PositionedDirectional(
+          start: 0,
+          end: 0,
+          bottom: 0,
+          child: SizedBox(
+              height: 1, child: ColoredBox(color: colors.border)),
+        ),
+        Row(children: [
+          Expanded(
+            child: SidePaneTabBar(
+              tabs: [for (final t in st.tabs) t.toStrip()],
+              activeId: st.activeId,
+              strings: strings,
+              onActivate: n.activate,
+              onClose: n.close,
+              onCloseOthers: n.closeOthers,
+              onCloseAll: n.closeAll,
+              onAdd: n.add,
+              onOverview: n.toggleOverview,
+            ),
+          ),
+          PaneRoundButton(
+            k: 'paneFullscreen',
+            icon: full ? Icons.close_fullscreen : Icons.open_in_full,
+            label: full ? r.sidePaneFullViewExit : r.sidePaneFullViewEnter,
+            onTap: () =>
+                ref.read(paneFullscreenProvider.notifier).state = !full,
+          ),
+          PaneRoundButton(
+            k: 'paneClose',
+            icon: Icons.close,
+            label: r.commonClose,
+            onTap: () => ref.read(chromeProvider.notifier).closeOverlays(),
+          ),
+          const SizedBox(width: 2),
+        ]),
+      ]),
+      Expanded(
+        child: st.overview
+            ? Align(
+                alignment: AlignmentDirectional.topStart,
+                child: SidePaneTabOverview(
+                  openTabs: [for (final t in st.tabs) t.toStrip()],
+                  closedTabs: [for (final t in st.closed) t.toStrip()],
+                  strings: strings,
+                  activeId: st.activeId,
+                  onSelectOpen: n.activate,
+                  onReopen: (id) =>
+                      n.open(st.closed.firstWhere((t) => t.id == id)),
+                  onCloseOpen: n.close,
+                ),
+              )
+            : ColoredBox(
+                color: colors.background,
+                child: active == null
+                    ? _NewTab(strings: strings, ar: ar)
+                    : _Body(tab: active, strings: strings, ar: ar),
+              ),
+      ),
+    ]);
+  }
+}
+
+class _Body extends ConsumerWidget {
+  const _Body({required this.tab, required this.strings, required this.ar});
+  final PaneTab tab;
+  final ExplorerStrings strings;
+  final bool ar;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final slots = ReevSlotsScope.of(context);
+    final ws = _workspacePath(ref);
+    // Keep the workspace file-watcher alive while the pane is shown.
+    ref.watch(hostWatcherProvider);
+    switch (tab.kind) {
+      case PaneTabKind.files:
+        return _Files(strings: strings, workspacePath: ws);
+      case PaneTabKind.review:
+        if (slots.git != null) return slots.git!(context);
+        return ws == null
+            ? _Stub(ScreensL10n.of(context).sidePaneNoWorkspace)
+            : GitScreen(
+                workspacePath: ws,
+                service: ref.watch(gitServiceProvider) ??
+                    const UnimplementedGitService(),
+              );
+      case PaneTabKind.terminal:
+        if (slots.terminal != null) return slots.terminal!(context);
+        return ws == null
+            ? _Stub(ScreensL10n.of(context).sidePaneNoWorkspace)
+            : TerminalView(workspacePath: ws);
+      case PaneTabKind.diff:
+        return slots.diff?.call(context, tab.path ?? '') ??
+            _Stub(tab.path ?? '');
+      case PaneTabKind.selectionChat:
+        return SessionScreen(sessionId: tab.sessionId ?? '', embedded: true);
+      case PaneTabKind.subagent:
+        // Reference SubagentSessionSidePane: the child session's own pane,
+        // read-only (`readOnly` on its SessionPane). Our embedded
+        // SessionScreen is that pane.
+        return SessionScreen(
+            sessionId: tab.sessionId ?? '', embedded: true, readOnly: true);
+      case PaneTabKind.plan:
+        return PlanDetailPane(
+          sessionId: tab.sessionId ?? '',
+          toolCallId: tab.toolCallId ?? '',
+          initialMarkdown: tab.initialMarkdown,
+        );
+      case PaneTabKind.browser:
+        return BrowserPane(
+            initialUrl: tab.path == null || tab.path!.isEmpty ? null : tab.path);
+      case PaneTabKind.plugin:
+        return PluginPaneHost(
+          scopeId: tab.id,
+          title: tab.title,
+          onClose: () =>
+              ref.read(paneTabsProvider.notifier).close(tab.id),
+        );
+      case PaneTabKind.other:
+        return tab.title.isEmpty
+            ? _NewTab(strings: strings, ar: ar)
+            : _Stub(ScreensL10n.of(context).sidePaneTabUnavailable);
+    }
+  }
+
+  String? _workspacePath(WidgetRef ref) =>
+      ref.watch(activeWorkspacePathProvider);
+}
+
+class _Files extends ConsumerStatefulWidget {
+  const _Files({required this.strings, required this.workspacePath});
+  final ExplorerStrings strings;
+  final String? workspacePath;
+  @override
+  ConsumerState<_Files> createState() => _FilesState();
+}
+
+/// A PDF by extension. The doc preview resolves the kind from the bytes, but
+/// this branch only decides which widget to build, before any read.
+bool _isPdf(String path) => path.toLowerCase().endsWith('.pdf');
+
+class _FilesState extends ConsumerState<_Files> {
+  FileTreeController? _c;
+  ViewerSource? _source;
+  ViewerContent _content = const ViewerContent.loading();
+  int _loadGen = 0;
+  Uint8List? _imageBytes;
+  bool _editing = false;
+  TextEditingController? _editCtl;
+  bool _saving = false;
+
+  /// The read that filled the viewer. Its revision is what a save sends back;
+  /// null means the read did not cover the whole file, so there is nothing to
+  /// send and an edit must not be written.
+  TextFileRead? _read;
+
+  FilesOps? get _ops {
+    final rpc = ref.read(hostRpcProvider);
+    return rpc == null ? null : FilesOps(rpc);
+  }
+
+  Future<void> _run(Future<void> Function(FilesOps o) f) async {
+    final o = _ops;
+    if (o == null) return;
+    try {
+      await f(o);
+      await _c?.refresh();
+    } catch (e) {
+      if (mounted) {
+        await showFilesError(context, ref, e, onGranted: () => _c?.refresh());
+      }
+    }
+  }
+
+  Future<void> _create(String dir, {required bool isDir}) async {
+    final l = widget.strings.edit!;
+    final name = await askName(context,
+        label: isDir ? l.newFolder : l.newFile, ok: l.save, cancel: l.cancel);
+    if (name == null) return;
+    await _run((o) => o.create(joinPath(dir, name), dir: isDir));
+  }
+
+  Future<void> _onMenu(TreeRow row, RowMenuAction a) async {
+    final l = widget.strings.edit!;
+    switch (a) {
+      case RowMenuAction.newFile:
+        return _create(row.path, isDir: false);
+      case RowMenuAction.newFolder:
+        return _create(row.path, isDir: true);
+      case RowMenuAction.rename:
+        final name = await askName(context,
+            label: l.rename, initial: pathLeaf(row.path), ok: l.save, cancel: l.cancel);
+        if (name == null || name == pathLeaf(row.path)) return;
+        await _run((o) => o.rename(row.path, joinPath(parentOf(row.path), name)));
+        if (_source?.path == row.path && mounted) setState(() => _source = null);
+      case RowMenuAction.delete:
+        if (!await askConfirm(context,
+            title: '${l.delete}: ${pathLeaf(row.path)}', ok: l.delete, cancel: l.cancel)) {
+          return;
+        }
+        await _run((o) => o.delete(row.path));
+        if (_source != null && _source!.path.startsWith(row.path) && mounted) {
+          setState(() => _source = null);
+        }
+      default:
+    }
+  }
+
+  void _startEdit() {
+    _editCtl?.dispose();
+    _editCtl = TextEditingController(text: _content.text);
+    setState(() => _editing = true);
+  }
+
+  Future<void> _save() async {
+    final src = _source;
+    final o = _ops;
+    final read = _read;
+    if (src == null || o == null || _saving) return;
+    if (read == null || read.revision == null) {
+      // No revision: the loaded text is a partial read, so writing it back
+      // would overwrite the rest of the file. Say so instead of writing.
+      ReevToaster.show(context,
+          message: context.r.codeViewerTooLargeToEdit('256 KiB'),
+          kind: ReevToastKind.warning);
+      return;
+    }
+    setState(() => _saving = true);
+    final text = _editCtl?.text ?? '';
+    try {
+      await o.save(read, text);
+      // The revision just used is spent. Re-read so the next save is a real
+      // optimistic write too; if that read fails, no revision is kept and the
+      // edit button goes away rather than offering a blind write.
+      TextFileRead? after;
+      try {
+        after = await o.readTextFile(src.path, length: kTextReadMaxBytes);
+      } catch (_) {
+        after = null;
+      }
+      if (!mounted) return;
+      setState(() {
+        _read = after;
+        _content = ViewerContent.ready(text);
+        _editing = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      if (RegExp(r'changed since|revision', caseSensitive: false).hasMatch('$e')) {
+        ReevToaster.show(context,
+            message: context.r.codeViewerEditConflict,
+            kind: ReevToastKind.warning);
+      } else {
+        await showFilesError(context, ref, e, onGranted: () {});
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Widget _editor(BuildContext context) {
+    final l = widget.strings.edit!;
+    final c = context.colors;
+    final t = context.typography;
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Expanded(
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: TextField(
+            controller: _editCtl,
+            expands: true,
+            maxLines: null,
+            minLines: null,
+            textAlignVertical: TextAlignVertical.top,
+            keyboardType: TextInputType.multiline,
+            style: t.sm.copyWith(color: c.foreground, fontFamily: 'monospace'),
+            decoration: const InputDecoration(
+                border: InputBorder.none, contentPadding: EdgeInsets.all(12)),
+          ),
+        ),
+      ),
+      Padding(
+        padding: const EdgeInsets.all(8),
+        child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+          TextButton(
+              style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+              onPressed: _saving ? null : () => setState(() => _editing = false),
+              child: Text(l.cancel)),
+          const SizedBox(width: 8),
+          FilledButton(
+              style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
+              onPressed: _saving ? null : _save,
+              child: Text(l.save)),
+        ]),
+      ),
+    ]);
+  }
+
+  /// Load the selected file into the preview overlay (files lane:
+  /// host/file/readTextFile {path, offset?, length?} -> {content, truncated,
+  /// isBinary, ...}). Fetches up to 400 KiB; the 2000-line display cap is
+  /// applied client-side. A "more" indicator for truncated files needs an
+  /// explorer affordance (reported); binary files get the binary state.
+  Future<void> _openViewer(ViewerSource src) async {
+    // Video/audio files open the media preview dialog (media-preview channel)
+    // instead of the text viewer, like the original PreviewPane.
+    if (src.kind == ViewerKind.file &&
+        await openMediaPreview(context, ref, src.path, src.title)) {
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _source = src;
+      _editing = false;
+      _read = null;
+      _content = const ViewerContent.loading();
+    });
+    final gen = ++_loadGen;
+    _imageBytes = null;
+    if (src.kind == ViewerKind.document) {
+      // docx/pptx/xlsx: DocumentPreviewPane reads and renders by itself.
+      setState(() => _content = const ViewerContent.ready(''));
+      return;
+    }
+    if (src.kind == ViewerKind.image) {
+      // Image: read the bytes and render them. A READ failure shows the
+      // "can't read" state (and the grant flow for outside-root refusals); a
+      // DECODE failure is shown by FileImagePreview as "preview unavailable".
+      try {
+        final bytes = await loadImageBytes(
+            ref.read(fileImageLoaderProvider), src.path);
+        if (gen != _loadGen || !mounted) return;
+        setState(() {
+          _imageBytes = bytes;
+          _content = const ViewerContent.ready('');
+        });
+      } catch (e) {
+        if (gen != _loadGen || !mounted) return;
+        setState(() => _content = const ViewerContent.missing());
+        if (needsFilesGrant(
+            granted: ref.read(allFilesAccessProvider),
+            outsideRoot: isOutsideRootError(e))) {
+          showFilesError(context, ref, e, onGranted: () => _c?.refresh());
+        }
+      }
+      return;
+    }
+    if (src.kind != ViewerKind.file) {
+      setState(() => _content = const ViewerContent.imageUnavailable());
+      return;
+    }
+    final ops = _ops;
+    if (ops == null) {
+      setState(() => _content = const ViewerContent.missing());
+      return;
+    }
+    try {
+      // 256 KiB is the hub's clamp; asking for more is silently cut to this.
+      final res = await ops.readTextFile(src.path, length: kTextReadMaxBytes);
+      if (gen != _loadGen || !mounted) return;
+      if (res.isBinary) {
+        setState(() => _content = const ViewerContent.binary());
+        return;
+      }
+      var text = res.content;
+      final lines = text.split('\n');
+      // The 2000-line display cap makes the shown text a partial view too, so
+      // it must count as truncated: editing what is shown would drop the rest.
+      final linesCapped = lines.length > 2000;
+      if (linesCapped) text = lines.take(2000).join('\n');
+      setState(() {
+        _read = res;
+        _content =
+            ViewerContent.ready(text, truncated: res.truncated || linesCapped);
+      });
+    } catch (e) {
+      if (gen == _loadGen && mounted) {
+        setState(() => _content = const ViewerContent.missing());
+        if (needsFilesGrant(
+            granted: ref.read(allFilesAccessProvider),
+            outsideRoot: isOutsideRootError(e))) {
+          showFilesError(context, ref, e, onGranted: () => _c?.refresh());
+        }
+      }
+    }
+  }
+
+  Future<void> _openExternal(String path) async {
+    final ok = await ReevRuntimeChannel().openExternal(path);
+    if (!ok && mounted) {
+      ReevToaster.show(context,
+          message: widget.strings.viewerOpenExternalFailed,
+          kind: ReevToastKind.warning);
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    final src = ref.read(fileTreeSourceProvider);
+    final ws = widget.workspacePath;
+    if (src != null && ws != null) {
+      _c = FileTreeController(workspacePath: ws, source: src)..init();
+    }
+  }
+
+  @override
+  void didUpdateWidget(_Files old) {
+    super.didUpdateWidget(old);
+    if (old.workspacePath == widget.workspacePath) return;
+    // The active folder changed (picked in the composer): rebuild the tree.
+    _c?.dispose();
+    _c = null;
+    _source = null;
+    _editing = false;
+    _loadGen++;
+    final src = ref.read(fileTreeSourceProvider);
+    final ws = widget.workspacePath;
+    if (src != null && ws != null) {
+      _c = FileTreeController(workspacePath: ws, source: src)..init();
+    }
+  }
+
+  @override
+  void dispose() {
+    _c?.dispose();
+    _editCtl?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // File-watcher push events refresh the tree + git overlay (debounced).
+    ref.listen(workspaceFsTickProvider, (_, _) => _c?.refresh());
+    final c = _c;
+    if (c == null) {
+      final sl = ScreensL10n.of(context);
+      return _Empty(
+          icon: Icons.folder_open,
+          title: sl.sidePaneNoFiles,
+          hint: sl.sidePaneNoFilesHint);
+    }
+    final canEdit = _source != null &&
+        _source!.kind == ViewerKind.file &&
+        _content.state == ViewerContentState.ready &&
+        !_content.truncated &&
+        _read?.revision != null;
+    final l = widget.strings.edit;
+    final pane = FileManagerPane(
+        controller: c,
+        strings: widget.strings,
+        mobileOverlay: true,
+        source: _source,
+        content: _content,
+        documentBuilder: _source?.kind == ViewerKind.document
+            ? (ctx) {
+                final rpc = ref.read(hostRpcProvider);
+                if (rpc == null) {
+                  return Center(child: Text(widget.strings.viewerMissing));
+                }
+                final host = docPreviewHostFor(rpc);
+                final labels = docLabelsOf(ctx, ctx.r);
+                // PDF preview needs the pdfrx platform view, which lives in
+                // reev_pdf_preview. That package is not wired into the app
+                // yet, so a PDF gets an honest one-line state instead of a
+                // spinner or a blank pane. Every other document kind is
+                // unchanged.
+                if (_isPdf(_source!.path)) {
+                  return Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Semantics(
+                        liveRegion: true,
+                        child: Text(
+                          Localizations.localeOf(ctx).languageCode == 'ar'
+                              ? 'معاينة PDF غير متاحة بعد.'
+                              : 'PDF preview is not available yet.',
+                          key: const ValueKey('pdf-unavailable'),
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                    ),
+                  );
+                }
+                return DocumentPreviewPane(
+                  key: ValueKey('doc:${_source!.path}'),
+                  path: _source!.path,
+                  host: host,
+                  dark: Theme.of(ctx).brightness == Brightness.dark,
+                  labels: labels,
+                );
+              }
+            : null,
+        onOpenExternal: _source != null &&
+                (_source!.kind == ViewerKind.document ||
+                    _source!.kind == ViewerKind.image ||
+                    _content.state == ViewerContentState.binary)
+            ? () => _openExternal(_source!.path)
+            : null,
+        imageBuilder: _imageBytes == null
+            ? null
+            : (_) => FileImagePreview(
+                bytes: _imageBytes!,
+                unavailableText: widget.strings.viewerImageUnavailable),
+        onNavigate: _openViewer,
+        onMenuAction: _onMenu,
+        onEdit: canEdit ? _startEdit : null,
+        editorBuilder: _editing ? _editor : null,
+        onCloseViewer: () => setState(() {
+              _source = null;
+              _editing = false;
+              _loadGen++;
+            }));
+    if (l == null || _source != null) return pane;
+    return Stack(children: [
+      Positioned.fill(child: pane),
+      PositionedDirectional(
+        end: 16,
+        bottom: 16,
+        child: PopupMenuButton<bool>(
+          tooltip: l.newFile,
+          onSelected: (dir) => _create(widget.workspacePath!, isDir: dir),
+          itemBuilder: (_) => [
+            PopupMenuItem(value: false, child: Text(l.newFile)),
+            PopupMenuItem(value: true, child: Text(l.newFolder)),
+          ],
+          child: Container(
+            width: 48,
+            height: 48,
+            decoration: BoxDecoration(
+                color: context.colors.foreground, shape: BoxShape.circle),
+            child: Icon(Icons.add, color: context.colors.background),
+          ),
+        ),
+      ),
+    ]);
+  }
+}
+
+/// "New tab" page: pick what to open (original new-tab).
+class _NewTab extends ConsumerWidget {
+  const _NewTab({required this.strings, required this.ar});
+  final ExplorerStrings strings;
+  final bool ar;
+
+  /// Original SessionPane.handleOpenSelectionSideConversation: create the
+  /// child session on the ACTIVE conversation's topic, then open its tab.
+  Future<void> _openSelectionSideChat(BuildContext context, WidgetRef ref) async {
+    final n = ref.read(paneTabsProvider.notifier);
+    final sid = ref.read(activeSessionIdProvider);
+    final t = ref.read(rs.conversationTransportProvider);
+    if (sid == null || t is! rs.ReevWsConversationTransport) return;
+    final title = context.r.sidePaneSelectionChat;
+    try {
+      final ack = await t.sendCommand(
+        type: 'createSelectionSideSession',
+        sessionId: sid,
+        payload: const {},
+        commandId: rs.newCommandId(),
+      );
+      final res = ack.result;
+      final child = res is Map ? res['sessionId'] as String? : null;
+      if ((!ack.isAdmitted && ack.status != 'noop') || child == null) {
+        throw StateError('rejected');
+      }
+      n.open(PaneTab('selchat.$child', PaneTabKind.selectionChat, title,
+          sessionId: child));
+    } catch (e) {
+      if (context.mounted) {
+        ReevToaster.show(context,
+            message: hubErrorText(context, e,
+                fallback: context.r.cmdNotSupportedYet),
+            kind: ReevToastKind.warning);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final n = ref.read(paneTabsProvider.notifier);
+    final sideChatReady = ref.watch(activeSessionIdProvider) != null &&
+        ref.watch(rs.conversationTransportProvider)
+            is rs.ReevWsConversationTransport;
+    final items = [
+      (Icons.folder_open, strings.fileManagerTitle, true,
+          () => n.open(const PaneTab('files', PaneTabKind.files, ''))),
+      (Icons.difference_outlined, strings.tabReview, true,
+          () => n.open(PaneTab('review', PaneTabKind.review, strings.tabReview))),
+      (Icons.terminal, context.r.terminalTitle, true,
+          () => n.open(PaneTab('terminal', PaneTabKind.terminal, context.r.terminalTitle))),
+      (Icons.language, context.r.sidePaneWebViewTitle, true,
+          () => n.open(PaneTab('browser', PaneTabKind.browser, context.r.sidePaneWebViewTitle))),
+      // Side chat needs a live WS conversation; hidden (not disabled) when
+      // the hub cannot create one.
+      if (sideChatReady)
+        (Icons.chat_bubble_outline, context.r.sidePaneSelectionChat, true,
+            () => _openSelectionSideChat(context, ref)),
+    ];
+    final colors = context.colors;
+    final t = context.typography;
+    return ListView(padding: const EdgeInsets.all(12), children: [
+      for (final (icon, label, enabled, onTap) in items)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: Opacity(
+            opacity: enabled ? 1 : 0.5,
+            child: Material(
+              color: colors.foreground.withValues(alpha: 0.05),
+              borderRadius: BorderRadius.circular(12),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(12),
+                onTap: enabled ? onTap : null,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: Padding(
+                    padding: const EdgeInsetsDirectional.symmetric(
+                        horizontal: 12, vertical: 8),
+                    child: Row(children: [
+                      Icon(icon, size: 18, color: colors.foregroundSubtle),
+                      const SizedBox(width: 12),
+                      Expanded(
+                          child: Text(label,
+                              style: t.base
+                                  .copyWith(color: colors.foreground))),
+                    ]),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+    ]);
+  }
+}
+
+class _Stub extends StatelessWidget {
+  const _Stub(this.text);
+  final String text;
+  @override
+  Widget build(BuildContext context) => Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(text,
+              textAlign: TextAlign.center,
+              style: context.typography.sm
+                  .copyWith(color: context.colors.foregroundSubtle)),
+        ),
+      );
+}
+
+/// Icon + title + hint empty state (replaces a lone grey line).
+class _Empty extends StatelessWidget {
+  const _Empty({required this.icon, required this.title, required this.hint});
+  final IconData icon;
+  final String title, hint;
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final t = context.typography;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 32),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Container(
+            width: 48,
+            height: 48,
+            decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: colors.foreground.withValues(alpha: 0.06)),
+            child: Icon(icon, size: 22, color: colors.foregroundSubtle),
+          ),
+          const SizedBox(height: 14),
+          Text(title,
+              textAlign: TextAlign.center,
+              style: t.base.copyWith(
+                  fontWeight: FontWeight.w600, color: colors.foreground)),
+          const SizedBox(height: 4),
+          Text(hint,
+              textAlign: TextAlign.center,
+              style: t.sm.copyWith(color: colors.foregroundSubtle)),
+        ]),
+      ),
+    );
+  }
+}
+
+/// Hides the strip's own 1px bottom border so the header row draws one line
+/// across the strip and the buttons.
+

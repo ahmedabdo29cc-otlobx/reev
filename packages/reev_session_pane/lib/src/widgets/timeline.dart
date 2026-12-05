@@ -1,0 +1,432 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:reev_design/reev_design.dart';
+
+import '../l10n/strings.dart';
+import '../model/rows.dart';
+import 'row_view.dart';
+import 'turn_navigator.dart';
+
+/// Reverse list so growth at the bottom never shifts scroll (perf report).
+/// Stable keys + RepaintBoundary per row. Rows are given oldest-first; the
+/// list reverses them internally.
+class TimelineView extends StatefulWidget {
+  const TimelineView({
+    super.key,
+    required this.rows,
+    this.hasOlder = false,
+    this.onLoadOlder,
+    this.emptyLabel,
+    this.padding = EdgeInsets.zero,
+  });
+  final EdgeInsets padding;
+  final List<ConversationRow> rows;
+  final bool hasOlder;
+  final VoidCallback? onLoadOlder;
+  final String? emptyLabel;
+  @override
+  State<TimelineView> createState() => _TimelineViewState();
+}
+
+class _TimelineViewState extends State<TimelineView> {
+  /// Physical bound, not a heuristic: this many rows (>= ~24pt each) cannot
+  /// fit any phone viewport, so skip the shrink-wrapped layout entirely.
+  static const int _neverFitsRows = 60;
+
+  /// Whether the content fits the viewport (measured after layout). While it
+  /// fits the list is shrink-wrapped so it hugs the top; once it overflows the
+  /// normal lazy reversed list takes over. Starts true (first frame measures).
+  bool _fits = true;
+  final _scroll = ScrollController();
+  bool _atBottom = true;
+
+  /// Last measured viewport height, so a height change (a panel or a banner
+  /// appearing) can be compensated instead of shifting what the user reads.
+  // Only the newest [_window] rows are mounted. A sliver list lays out every
+  // row between index 0 and the target offset on a jump, so unbounded lists
+  // freeze (3-5 s at 2000 rows). "Older" grows the window.
+  static const _step = 150;
+  int _window = _step;
+
+  // Turn navigator (query map): keys per real user query, the query at the
+  // reading position, and a memoised item list.
+  final _rowKeys = <String, GlobalKey>{};
+  final _viewportKey = GlobalKey();
+  int _active = 0;
+  bool _activeQueued = false;
+  List<ConversationRow>? _itemsFor;
+  List<TurnNavigatorItem> _items = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _scroll.addListener(_scheduleActive);
+    _scroll.addListener(_maybeAutoLoadOlder);
+    _scroll.addListener(() {
+      final atBottom = _scroll.offset < 80;
+      if (atBottom != _atBottom) {
+        setState(() {
+          _atBottom = atBottom;
+          // Leaving the bottom: freeze the tail so rows that stream in below
+          // never shift what the user is reading. Back at the bottom: thaw.
+          _frozenLastId = atBottom || widget.rows.isEmpty ? null : widget.rows.last.id;
+        });
+      }
+    });
+  }
+
+  /// Id of the newest row shown while the user reads history; newer rows wait
+  /// until they return to the bottom (or send a message).
+  String? _frozenLastId;
+  List<ConversationRow>? _viewFor;
+  String? _viewId;
+  List<ConversationRow> _view = const [];
+
+  List<ConversationRow> get _rows {
+    final id = _frozenLastId;
+    if (id == null) return widget.rows;
+    if (identical(_viewFor, widget.rows) && _viewId == id) return _view;
+    final i = widget.rows.lastIndexWhere((r) => r.id == id);
+    _viewFor = widget.rows;
+    _viewId = id;
+    return _view = i < 0 ? widget.rows : widget.rows.sublist(0, i + 1);
+  }
+
+  @override
+  void didUpdateWidget(TimelineView old) {
+    super.didUpdateWidget(old);
+    if (_frozenLastId == null || identical(old.rows, widget.rows)) return;
+    // The user sent a message: show it.
+    final oldIds = {for (final r in old.rows) r.id};
+    final sent = widget.rows.any((r) => r is UserInputRow && !oldIds.contains(r.id));
+    if (sent) {
+      _frozenLastId = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_scroll.hasClients) _scroll.jumpTo(0);
+      });
+    }
+  }
+
+  void _scheduleActive() {
+    if (_activeQueued) return;
+    _activeQueued = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _activeQueued = false;
+      _recomputeActive();
+    });
+  }
+
+  void _recomputeActive() {
+    if (!mounted || _items.length < 2) return;
+    final vp = _viewportKey.currentContext?.findRenderObject();
+    if (vp is! RenderBox || !vp.hasSize) return;
+    final idx = resolveActiveTurnIndex(
+      rowIds: [for (final i in _items) i.rowId],
+      keysByRowId: _rowKeys,
+      viewport: vp,
+      thresholdY: vp.size.height * 0.33,
+    );
+    if (idx != _active) setState(() => _active = idx);
+  }
+
+  List<TurnNavigatorItem> _railItems(PaneStrings s) {
+    final rows = _rows;
+    if (identical(_itemsFor, rows)) return _items;
+    _itemsFor = rows;
+    return _items = buildTurnNavigatorItems(rows, s);
+  }
+
+  /// Grows the mounted window so an older query can be jumped to, then scrolls
+  /// to it. Rows older than the loaded window are not reachable from the rail
+  /// (they are not loaded yet).
+  Future<void> _jumpToTurn(String rowId) async {
+    final idx = _indexById(rowId);
+    if (idx == null) return;
+    final total = _rows.length;
+    final needed = total - idx + 8;
+    if (needed > _window) {
+      setState(() {
+        _window = needed;
+        _frozenLastId = null;
+      });
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return;
+    }
+    await TurnNavigatorJump(
+      controller: _scroll,
+      keysByRowId: _rowKeys,
+      rowIds: [for (final i in _items) i.rowId],
+    ).jumpTo(rowId);
+    _recomputeActive();
+  }
+
+  void _showTurnPreview(TurnNavigatorItem item, BuildContext railContext) {
+    final colors = railContext.colors;
+    showDialog<void>(
+      context: railContext,
+      barrierColor: Colors.transparent,
+      builder: (c) => Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: Padding(
+          padding: const EdgeInsetsDirectional.only(start: 64),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 320),
+            child: Material(
+              color: colors.card,
+              elevation: 8,
+              borderRadius: BorderRadius.circular(12),
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(item.userPreview,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            fontWeight: FontWeight.w500,
+                            fontSize: 14,
+                            color: colors.foreground)),
+                    const SizedBox(height: 8),
+                    Text(item.assistantPreview,
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 14,
+                          color: item.kind == TurnPreviewKind.text
+                              ? colors.foreground.withValues(alpha: 0.8)
+                              : colors.foregroundSubtle,
+                        )),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  // O(1) id lookup (was O(n) per call, O(n^2) per rebuild on long sessions).
+  List<ConversationRow>? _idsFor;
+  Map<String, int> _ids = const {};
+  int? _indexById(String id) {
+    if (!identical(_idsFor, _rows)) {
+      _idsFor = _rows;
+      _ids = {
+        for (var i = 0; i < _rows.length; i++) _rows[i].id: i,
+      };
+    }
+    return _ids[id];
+  }
+
+  /// Reverse list: offset 0 is the newest row, so this never touches
+  /// maxScrollExtent. Far away: jump (cheap), near: animate.
+  void _jumpLatest() {
+    final vp = _scroll.position.viewportDimension;
+    setState(() => _frozenLastId = null);
+    if (_scroll.offset > vp * 3) {
+      _scroll.jumpTo(0);
+    } else {
+      _scroll.animateTo(
+        0,
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOut,
+      );
+    }
+  }
+
+  /// Paging at the top of the history (reference: ConversationTimeline calls
+  /// loadOlder from its scroll handler). Growing the mounted window is local
+  /// and instant; fetching an older page asks the host. Reversed list, so
+  /// reaching the top is offset == maxScrollExtent and prepended rows never
+  /// shift what is being read.
+  bool _autoLoading = false;
+  void _maybeAutoLoadOlder() {
+    if (_autoLoading || !mounted) return;
+    if (!_scroll.hasClients) return;
+    final p = _scroll.position;
+    if (p.maxScrollExtent <= 0 || p.pixels < p.maxScrollExtent - 24) return;
+    final total = _rows.length;
+    final base = total - (total < _window ? total : _window);
+    if (base > 0) {
+      _autoLoading = true;
+      setState(() => _window += _step);
+      WidgetsBinding.instance.addPostFrameCallback((_) => _autoLoading = false);
+      return;
+    }
+    if (!widget.hasOlder || widget.onLoadOlder == null) return;
+    _autoLoading = true;
+    Future.sync(() => widget.onLoadOlder!()).whenComplete(() {
+      _autoLoading = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = PaneStrings.of(context);
+    if (_rows.isEmpty) {
+      return Center(
+        child: ReevEmptyState(
+          icon: Icons.chat_bubble_outline,
+          title: widget.emptyLabel ?? s.t('empty'),
+        ),
+      );
+    }
+    final total = _rows.length;
+    final n = total < _window ? total : _window;
+    final base = total - n; // rows[base..total) are mounted
+    final hidden = base > 0;
+    final extra = (hidden || widget.hasOlder) ? 1 : 0;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients) return;
+      final over = _scroll.position.maxScrollExtent > 0.5;
+      if (over == _fits) setState(() => _fits = !over);
+    });
+    final navItems = _railItems(s);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _scheduleActive());
+    return LayoutBuilder(builder: (ctx, constraints) {
+      // No scroll compensation for a height change here: this list is
+      // `reverse: true`, so its content is anchored at the bottom end and the
+      // reading line already holds when a panel or banner appears above it
+      // (measured: a 92px status panel leaves the line where it was). Jumping
+      // the offset by the height delta on top of that moved the line by the
+      // full delta - the old code did exactly that, unnoticed because the
+      // panel used to render nothing in that state.
+      // The rail lives in its own gutter: when it is shown the content column
+      // is inset by its width so no bar can ever draw over a message.
+      final railVisible = navItems.length >= 2 &&
+          constraints.maxWidth >= kTurnNavigatorMinWidthPx;
+      final gutter = railVisible ? TurnNavigatorRail.gutterWidth : 0.0;
+      final rtl = Directionality.of(ctx) == TextDirection.rtl;
+      final listPadding = EdgeInsets.fromLTRB(
+        widget.padding.left + (rtl ? 0 : gutter),
+        widget.padding.top,
+        widget.padding.right + (rtl ? gutter : 0),
+        widget.padding.bottom,
+      );
+      return Stack(
+      children: [
+        SelectionArea(
+          child: KeyedSubtree(
+            key: const Key('timeline'),
+            child: ListView.builder(
+            key: _viewportKey,
+            controller: _scroll,
+            reverse: true,
+            // Short conversations start under the header (top-aligned, as in
+            // the old app). A reversed list otherwise pins its few rows to
+            // the composer. shrinkWrap sizes the list to its content (aligned
+            // to the top of the Stack); _fits flips off once the measured
+            // scroll extent shows an overflow.
+            shrinkWrap: _fits && total <= _neverFitsRows,
+            padding: listPadding,
+            itemCount: n + extra,
+            findChildIndexCallback: (k) {
+              if (k is ValueKey<String>) {
+                final i = _indexById(k.value);
+                return (i == null || i < base) ? null : n - 1 - (i - base);
+              }
+              return null;
+            },
+            itemBuilder: (c, i) {
+              if (i >= n) {
+                return SelectionContainer.disabled(
+                  child: TextButton(
+                    key: const Key('load-older'),
+                    onPressed: () {
+                      if (hidden) {
+                        setState(() => _window += _step);
+                      } else {
+                        widget.onLoadOlder?.call();
+                      }
+                    },
+                    child: Text(s.t('older')),
+                  ),
+                );
+              }
+              final row = _rows[total - 1 - i];
+              final view = RowView(row);
+              if (row is UserInputRow && row.isRealUser) {
+                return RepaintBoundary(
+                  key: ValueKey<String>(row.id),
+                  child: KeyedSubtree(
+                    key: _rowKeys.putIfAbsent(
+                        row.id, () => GlobalKey(debugLabel: 'turn-${row.id}')),
+                    child: view,
+                  ),
+                );
+              }
+              return RepaintBoundary(
+                key: ValueKey<String>(row.id),
+                child: view,
+              );
+            },
+          ),
+        ),
+        ),
+        if (!_atBottom)
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 8,
+            child: Center(
+              child: Semantics(
+                button: true,
+                label: s.t('jumpLatest'),
+                child: ReevPressable(
+                  key: const Key('jump-latest'),
+                  onTap: _jumpLatest,
+                  // 48dp touch target around the 32px circle
+                  child: SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: Center(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: context.colors.card.withValues(alpha: 0.95),
+                          border: Border.all(color: context.colors.border),
+                        ),
+                        child: SizedBox(
+                          width: 32,
+                          height: 32,
+                          child: Icon(
+                            Icons.arrow_downward,
+                            size: 16,
+                            color: context.colors.foreground,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        if (navItems.length >= 2)
+          PositionedDirectional(
+            start: 0,
+            top: 0,
+            bottom: 0,
+            child: TurnNavigatorRail(
+              items: navItems,
+              activeIndex:
+                  _active.clamp(0, navItems.isEmpty ? 0 : navItems.length - 1),
+              width: constraints.maxWidth,
+              strings: s,
+              onJump: (item) => _jumpToTurn(item.rowId),
+              onPreview: _showTurnPreview,
+            ),
+          ),
+      ],
+    );
+    });
+  }
+}

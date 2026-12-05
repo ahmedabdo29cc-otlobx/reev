@@ -1,0 +1,20 @@
+[package]
+name = "reev-supervisor"
+version.workspace = true
+edition.workspace = true
+description = "Node CLI/server process supervision for the REEV hub: spawn, env, readiness, restart policy, rootfs validation"
+
+[lints]
+workspace = true
+
+[dependencies]
+sha2 = "0.10"
+reev-agent-tools = { path = "../reev-agent-tools" }
+serde_json = { version = "1", optional = true }
+reev-protocol = { path = "../reev-protocol", default-features = false, optional = true }
+
+[features]
+hub = ["dep:reev-protocol", "dep:serde_json"]
+
+[dev-dependencies]
+tempfile = "3"

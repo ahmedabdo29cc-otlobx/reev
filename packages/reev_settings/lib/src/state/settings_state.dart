@@ -1,0 +1,1578 @@
+import 'package:flutter/foundation.dart';
+import 'db_profile.dart';
+export 'db_profile.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+enum SettingsLocalePref { system, en, ar }
+
+enum SettingsThemeMode { system, dark, zaiLight }
+
+enum InterfaceMode { coding, office }
+
+enum ToolSearchMode { auto, local, off }
+
+enum InteractionBehavior { queue, guide }
+
+enum McpStatus { connected, connecting, failed, needsAuth, disabled }
+
+class McpServerItem {
+  const McpServerItem({
+    required this.name,
+    required this.type,
+    required this.status,
+    this.toolCount = 0,
+    this.scopeIsWorkspace = false,
+    this.pluginName,
+    this.error,
+    this.failureKind,
+    this.command = '',
+    this.args = '',
+    this.url = '',
+    this.enabled = true,
+    this.editable = true,
+    this.rawConfig = const {},
+  });
+  final String name;
+  final String type;
+  final McpStatus status;
+  final int toolCount;
+  final bool scopeIsWorkspace;
+  final String? pluginName;
+
+  /// Reference row switch (mcp-sync set-enabled). Disabled servers render
+  /// the muted dot and keep their config.
+  final bool enabled;
+
+  /// Reference canEdit: only zcode-source servers open the form; servers
+  /// imported from other agents' config dirs (source "agents") are read-only.
+  final bool editable;
+
+  /// Hub-reported failure detail (overlay 84 mcp/list): [error] is the raw
+  /// host text for diagnostics; [failureKind] picks the localized reason.
+  final String? error;
+  final String? failureKind;
+
+  /// Last known config fields, for the edit form's initial values.
+  final String command;
+  final String args;
+  final String url;
+
+  /// The raw hub config map, unmodified. The edit form preloads through
+  /// mcpFormFromConfig and mcpFormConfig merges over it, so keys the form
+  /// does not show (headers, oauth, env, unknown extras) survive a save.
+  final Map rawConfig;
+}
+
+/// Phase of one hub-backed list load: connecting until the hub answers,
+/// loading while a fetch is in flight, ready with data, error with a
+/// message and a retry.
+enum LoadPhase { connecting, loading, ready, error }
+
+/// Load state of one hub-backed settings list. Every list surface reads
+/// [phase], [error] and [retry] from this one shape instead of dropping
+/// loading and error through `valueOrNull` and sitting on a misleading
+/// empty list.
+class LoadState {
+  const LoadState(this.phase, {this.error, this.retry});
+  final LoadPhase phase;
+  final String? error;
+
+  /// Re-run the fetch (app glue invalidates the backing provider).
+  final Future<void> Function()? retry;
+}
+
+/// Maps one hub-backed list fetch to a [LoadState]: no provider value at
+/// all or a data value of null (hub not connected) is connecting, an
+/// in-flight fetch is loading, an error carries its message with the
+/// "Exception: " prefix stripped, data is ready. [retry] is attached in
+/// every phase so a surface can offer it wherever it helps (a connecting
+/// state that never resolves earns it too). The single mapping every
+/// settings list surface uses; app glue calls it from provider listeners.
+LoadState loadStateOf<T>(
+  AsyncValue<T>? value, {
+  Future<void> Function()? retry,
+}) {
+  if (value != null && value.hasError) {
+    var message = '${value.error}';
+    const prefix = 'Exception: ';
+    if (message.startsWith(prefix)) {
+      message = message.substring(prefix.length);
+    }
+    return LoadState(LoadPhase.error, error: message, retry: retry);
+  }
+  if (value == null) return LoadState(LoadPhase.connecting, retry: retry);
+  if (value.isLoading) return LoadState(LoadPhase.loading, retry: retry);
+  if (value.valueOrNull == null) {
+    return LoadState(LoadPhase.connecting, retry: retry);
+  }
+  return LoadState(LoadPhase.ready, retry: retry);
+}
+
+class SkillItem {
+  const SkillItem({
+    required this.name,
+    this.id,
+    this.description,
+    this.scope = 'user',
+    this.enabled = true,
+    this.version = '',
+    this.author = '',
+    this.installPath = '',
+    this.installState = 'ready',
+    this.skillClass = 'a',
+    this.builtIn = false,
+    this.pluginId = '',
+    this.pluginName = '',
+  });
+  final String name;
+
+  /// Hub skill id (host/skill-registry/* commands); defaults to [name].
+  final String? id;
+  final String? description;
+
+  /// builtin | user | workspace | plugin (host/skill-registry scopes).
+  final String scope;
+  final bool enabled;
+
+  /// Detail-view fields (reference: SkillDetailField set). Empty = hidden.
+  final String version;
+  final String author;
+  final String installPath;
+
+  /// ready | needs-install (class-b skills with tool requirements).
+  final String installState;
+
+  /// Owning plugin on plugin-scope rows (hub skill-registry sends both
+  /// keys on every row, JSON null elsewhere): the skills lane groups
+  /// plugin rows by these. Empty when absent.
+  final String pluginId;
+  final String pluginName;
+
+  /// a | b (bundle classification).
+  final String skillClass;
+
+  /// Ships in the builtin bundle: no delete action (reference: plugin-scope
+  /// rows have no delete; the bundle is managed by the app, not the user).
+  final bool builtIn;
+
+  SkillItem copyWith({bool? enabled}) => SkillItem(
+    name: name,
+    id: id,
+    description: description,
+    scope: scope,
+    enabled: enabled ?? this.enabled,
+    version: version,
+    author: author,
+    installPath: installPath,
+    installState: installState,
+    skillClass: skillClass,
+    builtIn: builtIn,
+  );
+}
+
+class CommandItem {
+  const CommandItem({
+    required this.name,
+    this.description,
+    this.scopeIsWorkspace = false,
+    this.argumentHint = '',
+    this.prompt = '',
+    this.enabled = true,
+    this.filePath = '',
+    this.scope = 'user',
+    this.pluginName,
+    this.editable = true,
+  });
+  final String name;
+  final String? description;
+  final bool scopeIsWorkspace;
+
+  /// Reference CommandCard: the hint renders next to the /name.
+  final String argumentHint;
+
+  /// Slash-command body (the .md file's prompt). The form requires it and
+  /// the hub's write/updateCommandFile persists it - dropping it here is
+  /// what used to make a saved command lose its prompt.
+  final String prompt;
+
+  /// Reference CommandCard row switch (commands/setCommandEnabled).
+  final bool enabled;
+
+  /// Hub file path; deleteCommandFile and setCommandEnabled address the
+  /// command by it.
+  final String filePath;
+
+  /// user | workspace | plugin | skill | runtime (commands/listAll groups).
+  final String scope;
+
+  /// Plugin group label for plugin-scope rows.
+  final String? pluginName;
+
+  /// Reference isEditableUserCommand: only zcode-source user/workspace
+  /// commands open the form; plugin, skill, runtime and imported
+  /// (source "agents") rows are read-only.
+  final bool editable;
+
+  CommandItem copyWith({bool? enabled}) => CommandItem(
+    name: name,
+    description: description,
+    scopeIsWorkspace: scopeIsWorkspace,
+    argumentHint: argumentHint,
+    prompt: prompt,
+    enabled: enabled ?? this.enabled,
+    filePath: filePath,
+    scope: scope,
+    pluginName: pluginName,
+    editable: editable,
+  );
+}
+
+class HookItem {
+  const HookItem({
+    required this.event,
+    required this.command,
+    this.scopeIsWorkspace = false,
+    this.matcher = '',
+    this.type = 'process',
+    this.args = const [],
+    this.shell = '',
+    this.runAsync = false,
+    this.timeout,
+    this.statusMessage = '',
+    this.custom,
+    this.enabled = true,
+    this.raw = const {},
+  });
+  final String event;
+  final String command;
+  final bool scopeIsWorkspace;
+
+  /// Tool/glob matcher (reference HookForm; empty = all).
+  final String matcher;
+
+  /// process | command (reference HookType). Process runs with [args];
+  /// command runs through [shell] and may run [runAsync].
+  final String type;
+  final List<String> args;
+
+  /// Shell override for command-type hooks. The reference also allows the
+  /// legacy boolean `shell: true`; that form is preserved through [raw],
+  /// never edited here.
+  final String shell;
+  final bool runAsync;
+
+  /// Seconds; null falls back to the reference default (60) on save.
+  final int? timeout;
+  final String statusMessage;
+
+  /// Reference custom JSON object (advanced).
+  final Map<String, Object?>? custom;
+
+  /// Reference HooksList row switch. The hub persists the whole list
+  /// (saveHooks), so toggling re-saves the list with this flipped.
+  final bool enabled;
+
+  /// The exact hub row this hook was loaded from. Save starts from it and
+  /// overlays edited fields, so keys the form does not show survive the
+  /// round-trip.
+  final Map<String, Object?> raw;
+
+  HookItem copyWith({
+    String? event,
+    String? command,
+    bool? scopeIsWorkspace,
+    String? matcher,
+    String? type,
+    List<String>? args,
+    String? shell,
+    bool? runAsync,
+    int? timeout,
+    String? statusMessage,
+    Map<String, Object?>? custom,
+    bool? enabled,
+    Map<String, Object?>? raw,
+  }) => HookItem(
+    event: event ?? this.event,
+    command: command ?? this.command,
+    scopeIsWorkspace: scopeIsWorkspace ?? this.scopeIsWorkspace,
+    matcher: matcher ?? this.matcher,
+    type: type ?? this.type,
+    args: args ?? this.args,
+    shell: shell ?? this.shell,
+    runAsync: runAsync ?? this.runAsync,
+    timeout: timeout ?? this.timeout,
+    statusMessage: statusMessage ?? this.statusMessage,
+    custom: custom ?? this.custom,
+    enabled: enabled ?? this.enabled,
+    raw: raw ?? this.raw,
+  );
+}
+
+/// One workspace hook declaration's trust state (hub hooks channel
+/// workspaceStatus / trust / revokeTrust, rpc.rs:667-675): a workspace
+/// hook's switch stays locked until its declaration digest is trusted.
+class HookTrustItem {
+  const HookTrustItem({
+    required this.digest,
+    this.trusted = false,
+    this.event = '',
+    this.command = '',
+  });
+
+  /// hookDeclarationDigest the trust commands address.
+  final String digest;
+  final bool trusted;
+  final String event, command;
+}
+
+/// Live macOS permission state for computer use (reference
+/// cuaPermissionService). The permission group renders only from this
+/// list and stays hidden while it is empty - never a hardcoded status.
+class CuaPermissionItem {
+  const CuaPermissionItem({
+    required this.id,
+    required this.name,
+    required this.purpose,
+    this.granted,
+  });
+
+  /// accessibility | screenRecording.
+  final String id;
+  final String name, purpose;
+
+  /// null = unknown (probe pending).
+  final bool? granted;
+}
+
+class PluginItem {
+  const PluginItem({
+    required this.name,
+    required this.version,
+    this.description,
+    this.enabled = true,
+    this.builtIn = false,
+    this.updateTo,
+    this.id,
+    this.marketplace = '',
+    this.scope = 'user',
+    this.installedAt = '',
+    this.installPath = '',
+  });
+  final String name;
+  final String version;
+  final String? description;
+  final bool enabled;
+  final bool builtIn;
+  final String? updateTo;
+
+  /// Hub plugin id `name@marketplace` (plugins/* commands); defaults to name.
+  final String? id;
+  final String marketplace;
+
+  /// user | workspace (plugins/overview installed summary).
+  final String scope;
+  final String installedAt;
+  final String installPath;
+}
+
+/// One withheld MCP tool from host/mcp-pins/pending (contract pinned with
+/// the BE lane 2026-12-03): [{server, tool, status, description}] with
+/// status "new" | "changed".
+class McpPendingPinItem {
+  const McpPendingPinItem({
+    required this.server,
+    required this.tool,
+    required this.status,
+    this.description,
+  });
+  final String server;
+  final String tool;
+
+  /// new | changed (rug-pull defense: a changed hash means the server
+  /// altered a previously approved tool).
+  final String status;
+  final String? description;
+}
+
+/// Shared mapping (app glue shell/mcp_hub.dart calls this).
+McpPendingPinItem mcpPendingPinFromHub(Map e) {
+  String str(String k) => '${e[k] ?? ''}';
+  return McpPendingPinItem(
+    server: str('server'),
+    tool: str('tool'),
+    status: str('status') == 'changed' ? 'changed' : 'new',
+    description: str('description').isEmpty ? null : str('description'),
+  );
+}
+
+/// One marketplace entry from plugins/overview availablePlugins
+/// (plugins_agent.rs: {id "name@marketplace", name, marketplace, installed,
+///  description?, version?, listing?}).
+class StorePluginItem {
+  const StorePluginItem({
+    required this.name,
+    required this.marketplace,
+    this.description,
+    this.version = '',
+    this.installed = false,
+  });
+  final String name;
+  final String marketplace;
+  final String? description;
+  final String version;
+  final bool installed;
+
+  String get id => '$name@$marketplace';
+}
+
+/// Shared mapping (app glue shell/plugins_settings_hub.dart calls this).
+StorePluginItem storePluginItemFromOverview(Map e) {
+  String str(String k) => '${e[k] ?? ''}';
+  return StorePluginItem(
+    name: str('name'),
+    marketplace: str('marketplace'),
+    description: str('description').isEmpty ? null : str('description'),
+    version: str('version'),
+    installed: e['installed'] == true,
+  );
+}
+
+/// One marketplace source from plugins/overview marketplaces
+/// (plugins_agent.rs summary: {id, name, source, pluginCount, description?,
+///  lastUpdated?, isOfficial?, featured?, refreshFailure?}).
+class PluginMarketplaceItem {
+  const PluginMarketplaceItem({
+    required this.id,
+    required this.name,
+    required this.source,
+    this.pluginCount = 0,
+    this.official = false,
+    this.refreshFailed = false,
+  });
+  final String id;
+  final String name;
+  final String source;
+  final int pluginCount;
+  final bool official;
+  final bool refreshFailed;
+}
+
+/// Shared mapping (app glue shell/plugins_settings_hub.dart calls this).
+PluginMarketplaceItem marketplaceFromOverview(Map e) {
+  String str(String k) => '${e[k] ?? ''}';
+  final id = str('id');
+  final src = e['source'];
+  return PluginMarketplaceItem(
+    id: id,
+    name: str('name').isEmpty ? id : str('name'),
+    source: src is String
+        ? src
+        : (src is Map
+            ? '${src['url'] ?? src['path'] ?? src['repo'] ?? ''}'
+            : ''),
+    pluginCount: e['pluginCount'] is int ? e['pluginCount'] as int : 0,
+    official: e['isOfficial'] == true,
+    refreshFailed: e['refreshFailure'] != null,
+  );
+}
+
+/// Maps one plugins/overview installedPlugins entry to a [PluginItem].
+/// Shape (reev-extensions plugins_agent.rs installed_summary:234):
+/// {id "name@marketplace", name, marketplace, enabled, scope, installPath,
+///  version?, description?, installedAt?, updateStatus, latestVersion?}.
+/// App glue (shell/plugins_settings_hub.dart) calls this so the page and
+/// its tests share one mapping. updateStatus "update-available" carries
+/// latestVersion, which the row shows as the update badge.
+PluginItem pluginItemFromOverview(Map e) {
+  String str(String k) => '${e[k] ?? ''}';
+  return PluginItem(
+    id: str('id'),
+    name: str('name').isEmpty ? str('id') : str('name'),
+    version: str('version'),
+    description: str('description').isEmpty ? null : str('description'),
+    enabled: e['enabled'] != false,
+    updateTo: str('updateStatus') == 'update-available'
+        ? str('latestVersion')
+        : null,
+    marketplace: str('marketplace'),
+    scope: str('scope') == 'workspace' ? 'workspace' : 'user',
+    installedAt: str('installedAt'),
+    installPath: str('installPath'),
+  );
+}
+
+/// A model selection as the hub stores it: {providerId, modelId,
+/// options:{reasoningLevel}}. Used for the per-agent model override
+/// (host/subagents setBuiltInModelOverride / setPluginAgentModelOverride).
+class SubagentModelSel {
+  const SubagentModelSel(this.providerId, this.modelId, [this.reasoningLevel]);
+  final String providerId, modelId;
+  final String? reasoningLevel;
+
+  @override
+  bool operator ==(Object other) =>
+      other is SubagentModelSel &&
+      other.providerId == providerId &&
+      other.modelId == modelId &&
+      other.reasoningLevel == reasoningLevel;
+  @override
+  int get hashCode => Object.hash(providerId, modelId, reasoningLevel);
+}
+
+/// One selectable model for the override control (from the hub
+/// model-selection view). [levels] are the reasoning levels the model
+/// supports, low to high (value + label); empty means no reasoning control.
+class SubagentModelChoice {
+  const SubagentModelChoice({
+    required this.providerId,
+    required this.providerName,
+    required this.modelId,
+    required this.label,
+    this.levels = const [],
+    this.defaultLevel,
+    this.levelMap = const {},
+  });
+  final String providerId, providerName, modelId, label;
+  final List<({String value, String label})> levels;
+  final String? defaultLevel;
+
+  /// Wire level -> display level from config.optionSpecs.reasoningLevel.map
+  /// ("low=minimal"); empty when the model has none.
+  final Map<String, String> levelMap;
+
+  /// The hub sends no default level. Use [defaultLevel] when present, else
+  /// "medium" when the model has it, else the first level.
+  String pickDefaultLevel() {
+    for (final want in [defaultLevel, 'medium']) {
+      if (want != null && levels.any((l) => l.value == want)) return want;
+    }
+    return levels.first.value;
+  }
+}
+
+class SubagentItem {
+  const SubagentItem({
+    required this.name,
+    this.description,
+    this.toolsCount,
+    this.builtIn = false,
+    this.enabled = true,
+    this.id,
+    this.path,
+    this.color,
+    this.systemPrompt = '',
+    this.tools,
+    this.injectAgentsMd = true,
+    this.scopeIsWorkspace = false,
+    this.fromPlugin = false,
+    this.extra = const {},
+    this.modelSelection,
+    this.modelOverride,
+    this.pluginName,
+  });
+  final String name;
+  final String? description;
+
+  /// null = all tools
+  final int? toolsCount;
+  final bool builtIn;
+  final bool enabled;
+
+  /// Hub fields (host/subagents/list). [id] and [path] address the agent for
+  /// setEnabled / updateAgent / deleteAgent. [tools] null or ['*'] = all.
+  final String? id, path, color;
+  final String systemPrompt;
+  final List<String>? tools;
+  final bool injectAgentsMd, scopeIsWorkspace, fromPlugin;
+
+  /// Hub config keys the form does not edit (model, permissionMode,
+  /// maxTurns, skills, disallowedTools, background). Kept and re-sent on
+  /// update so an edit never drops them.
+  final Map<String, Object?> extra;
+
+  /// Effective model (agent.modelSelection) and the user override
+  /// (agent.modelSelectionOverride, null = none) from the hub list.
+  final SubagentModelSel? modelSelection, modelOverride;
+
+  /// Owning plugin's name for plugin agents (the list groups by it).
+  final String? pluginName;
+
+  /// Built-in and plugin agents are read-only profiles; their model and
+  /// reasoning effort are overridden inline (reference: supportsModelOverride).
+  bool get supportsModelOverride => (builtIn && (name == 'general-purpose' || name == 'Explore')) || fromPlugin;
+
+  SubagentItem withOverride(SubagentModelSel? sel) => SubagentItem(
+    name: name,
+    description: description,
+    toolsCount: toolsCount,
+    builtIn: builtIn,
+    enabled: enabled,
+    id: id,
+    path: path,
+    color: color,
+    systemPrompt: systemPrompt,
+    tools: tools,
+    injectAgentsMd: injectAgentsMd,
+    scopeIsWorkspace: scopeIsWorkspace,
+    fromPlugin: fromPlugin,
+    extra: extra,
+    modelSelection: modelSelection,
+    modelOverride: sel,
+    pluginName: pluginName,
+  );
+
+  SubagentItem copyWith({bool? enabled}) => SubagentItem(
+    name: name,
+    description: description,
+    toolsCount: toolsCount,
+    builtIn: builtIn,
+    enabled: enabled ?? this.enabled,
+    id: id,
+    path: path,
+    color: color,
+    systemPrompt: systemPrompt,
+    tools: tools,
+    injectAgentsMd: injectAgentsMd,
+    scopeIsWorkspace: scopeIsWorkspace,
+    fromPlugin: fromPlugin,
+    extra: extra,
+    modelSelection: modelSelection,
+    modelOverride: modelOverride,
+    pluginName: pluginName,
+  );
+}
+
+enum ProviderStatus { connected, notConfigured, error }
+
+/// Per-model metadata edited in the model editor sheet (reference:
+/// ProviderModelMetadataDialog). All fields optional except [enabled];
+/// a missing entry in [ProviderItem.modelMeta] means defaults.
+class ProviderModelMeta {
+  const ProviderModelMeta({
+    this.contextWindow,
+    this.maxOutputTokens,
+    this.enabled = true,
+    this.inputModalities = const {'text'},
+    this.reasoningLevels = const [],
+    this.reasoningMapping = '',
+  });
+
+  /// Context capacity in tokens (settingsModelProviderContextWindow).
+  final int? contextWindow;
+  final int? maxOutputTokens;
+  final bool enabled;
+
+  /// Subset of text | image | video | audio | pdf; 'text' is required.
+  final Set<String> inputModalities;
+
+  /// Ordered low-to-high reasoning level ids.
+  final List<String> reasoningLevels;
+
+  /// CEL-style mapping expression (reference: reasoning level mapping).
+  final String reasoningMapping;
+
+  ProviderModelMeta copyWith({
+    int? contextWindow,
+    int? maxOutputTokens,
+    bool? enabled,
+    Set<String>? inputModalities,
+    List<String>? reasoningLevels,
+    String? reasoningMapping,
+  }) => ProviderModelMeta(
+    contextWindow: contextWindow ?? this.contextWindow,
+    maxOutputTokens: maxOutputTokens ?? this.maxOutputTokens,
+    enabled: enabled ?? this.enabled,
+    inputModalities: inputModalities ?? this.inputModalities,
+    reasoningLevels: reasoningLevels ?? this.reasoningLevels,
+    reasoningMapping: reasoningMapping ?? this.reasoningMapping,
+  );
+}
+
+/// One entry of the add-provider template catalog (reference:
+/// ProviderTemplatePicker templates). Ship-time catalog data, not layout.
+class ProviderTemplateItem {
+  const ProviderTemplateItem({
+    required this.id,
+    required this.name,
+    required this.baseUrl,
+    required this.apiFormat,
+    this.apiKeyUrl = '',
+    this.official = false,
+  });
+  final String id;
+  final String name;
+  final String baseUrl;
+
+  /// openai-chat-completions | openai-responses | anthropic-messages.
+  final String apiFormat;
+
+  /// Where the user gets an API key ("Get API key" link); empty hides it.
+  final String apiKeyUrl;
+
+  /// Reference: OFFICIAL_PROVIDER_TEMPLATE_IDS group renders first.
+  final bool official;
+}
+
+/// One row of a provider model-discovery result (reference: model-list fetch
+/// after the API key is saved).
+class DiscoveredModelItem {
+  const DiscoveredModelItem({
+    required this.id,
+    this.contextWindow,
+    this.maxOutputTokens,
+    this.inputModalities = const [],
+    this.inputLabel = '',
+    this.outputLabel = '',
+  });
+  final String id;
+  final int? contextWindow;
+  final int? maxOutputTokens;
+
+  /// Canonical input modality tokens (text/image/video/audio/pdf) exactly as
+  /// the provider declared them; empty when it declared none.
+  final List<String> inputModalities;
+  final String inputLabel;
+  final String outputLabel;
+}
+
+class ProviderItem {
+  const ProviderItem({
+    required this.id,
+    required this.name,
+    required this.status,
+    this.models = const [],
+    this.baseUrl = '',
+    this.apiFormat = 'OpenAI',
+    this.builtIn = false,
+    this.apiKeySet = false,
+    this.modelLabels = const {},
+    this.enabled = true,
+    this.modelMeta = const {},
+    this.audioTranscription = false,
+  });
+  final String id;
+  final String name;
+  final ProviderStatus status;
+  final List<String> models;
+  final String baseUrl;
+
+  /// Wire api type: openai-chat-completions | openai-responses |
+  /// anthropic-messages (legacy fixtures carry a display name).
+  final String apiFormat;
+
+  /// google-liveapi only: api.audioTranscription (default off).
+  final bool audioTranscription;
+  final bool builtIn;
+  final bool apiKeySet;
+
+  /// modelId -> display name (only models that have one).
+  final Map<String, String> modelLabels;
+
+  /// Provider-level enable toggle (reference: enable/disable provider).
+  final bool enabled;
+
+  /// modelId -> per-model metadata (context window, modalities, ...).
+  final Map<String, ProviderModelMeta> modelMeta;
+
+  ProviderModelMeta metaFor(String modelId) =>
+      modelMeta[modelId] ?? const ProviderModelMeta();
+
+  ProviderItem copyWithModels(List<String> m) => ProviderItem(
+    id: id,
+    name: name,
+    status: status,
+    models: m,
+    baseUrl: baseUrl,
+    apiFormat: apiFormat,
+    builtIn: builtIn,
+    apiKeySet: apiKeySet,
+    modelLabels: modelLabels,
+    enabled: enabled,
+    modelMeta: modelMeta,
+    audioTranscription: audioTranscription,
+  );
+
+  ProviderItem copyWith({
+    String? name,
+    ProviderStatus? status,
+    String? baseUrl,
+    String? apiFormat,
+    bool? audioTranscription,
+    bool? apiKeySet,
+    bool? enabled,
+    Map<String, String>? modelLabels,
+    Map<String, ProviderModelMeta>? modelMeta,
+  }) => ProviderItem(
+    id: id,
+    name: name ?? this.name,
+    status: status ?? this.status,
+    models: models,
+    baseUrl: baseUrl ?? this.baseUrl,
+    apiFormat: apiFormat ?? this.apiFormat,
+    builtIn: builtIn,
+    apiKeySet: apiKeySet ?? this.apiKeySet,
+    modelLabels: modelLabels ?? this.modelLabels,
+    enabled: enabled ?? this.enabled,
+    modelMeta: modelMeta ?? this.modelMeta,
+    audioTranscription: audioTranscription ?? this.audioTranscription,
+  );
+}
+
+/// What the user typed in the add/edit provider form.
+class ProviderDraft {
+  const ProviderDraft({
+    required this.name,
+    required this.baseUrl,
+    this.apiKey = '',
+    this.apiFormat = 'openai-chat-completions',
+    this.modelId = '',
+    this.audioTranscription = false,
+  });
+  final String name, baseUrl, apiKey, apiFormat, modelId;
+
+  /// Written to api.audioTranscription for google-liveapi only.
+  final bool audioTranscription;
+}
+
+class MemoryFileItem {
+  const MemoryFileItem({
+    required this.path,
+    required this.updatedAt,
+    required this.body,
+  });
+  final String path;
+  final String updatedAt;
+  final String body;
+}
+
+class UsageSnapshot {
+  const UsageSnapshot({
+    required this.totalTokens,
+    required this.peakTokens,
+    required this.currentStreak,
+    required this.longestStreak,
+    required this.cacheHitRate,
+    required this.daily,
+  });
+  final int totalTokens;
+  final int peakTokens;
+  final int currentStreak;
+  final int longestStreak;
+  final double cacheHitRate;
+
+  /// daily token counts, oldest first
+  final List<int> daily;
+}
+
+class ArchivedSession {
+  const ArchivedSession({required this.title, required this.archivedAt, this.id = ''});
+  final String id;
+  final String title;
+  final String archivedAt;
+}
+
+class ShortcutItem {
+  const ShortcutItem({
+    required this.command,
+    required this.binding,
+    this.scope = 'Global',
+  });
+  final String command;
+  final String binding;
+  final String scope;
+}
+
+/// Single source of truth for the settings screens. The app wires real
+/// services into the same setters; screens never talk to services directly.
+class SettingsController extends ChangeNotifier {
+  SettingsController({
+    this.locale = SettingsLocalePref.system,
+    this.subagentMaxConcurrent = 4,
+    this.interfaceMode = InterfaceMode.coding,
+    this.officeSuggestions = true,
+    this.themeMode = SettingsThemeMode.system,
+    this.darkVariant = 'zai-dark',
+    this.lightVariant = 'zai-light',
+    this.uiFontSize = 14,
+    this.codeFontSize = 13,
+    this.showLineNumbers = true,
+    this.wrapLongLines = false,
+    this.lightCodeTheme = 'GitHub Light',
+    this.darkCodeTheme = 'GitHub Dark',
+    this.notificationEnabled = true,
+    this.notificationSound = true,
+    this.keepAwake = false,
+    this.closeToTray = false,
+    this.receivePreviewUpdates = false,
+    this.autoInstallUpdates = true,
+    this.toolSearchMode = ToolSearchMode.auto,
+    this.nativeSearchEnhancements = true,
+    this.interactionBehavior = InteractionBehavior.queue,
+    this.askAutoResolve = false,
+    this.modelIoFullRetention = false,
+    this.showReasoning = true,
+    this.showTodos = true,
+    this.groupExplore = true,
+    this.groupTerminal = true,
+    this.groupChanges = true,
+    this.terminalInheritProfile = true,
+    this.taskAutoArchive = false,
+    this.taskAutoArchiveDays = 14,
+    this.taskAutoDeleteDays,
+    this.httpProxy = '',
+    this.httpProxyNoProxy = '',
+    this.httpProxyCaCertPath = '',
+    this.terminalFontFamily = '',
+    this.dataBaseDir = '~',
+    this.memoryEnabled = true,
+    this.hooksEnabled = true,
+    this.browserControlEnabled = false,
+    this.allowInsecureCerts = false,
+    this.computerUseEnabled = false,
+    this.computerUseComposerEntry = true,
+    this.mcpServers = const [],
+    this.skills = const [],
+    this.commands = const [],
+    this.hooks = const [],
+    this.plugins = const [],
+    this.subagents = const [],
+    this.providers = const [],
+    this.memoryFiles = const [],
+    this.usage,
+    this.archived = const [],
+    this.shortcuts = const [],
+    this.userName,
+    this.appVersion = '',
+  });
+
+  SettingsLocalePref locale;
+  InterfaceMode interfaceMode;
+  bool officeSuggestions;
+  SettingsThemeMode themeMode;
+  String darkVariant;
+  String lightVariant;
+  double uiFontSize;
+  double codeFontSize;
+  bool showLineNumbers;
+  bool wrapLongLines;
+  String lightCodeTheme;
+  String darkCodeTheme;
+  bool notificationEnabled;
+  bool notificationSound;
+  bool keepAwake;
+  bool closeToTray;
+  bool receivePreviewUpdates;
+  bool autoInstallUpdates;
+  ToolSearchMode toolSearchMode;
+  bool nativeSearchEnhancements;
+  InteractionBehavior interactionBehavior;
+  bool askAutoResolve;
+  bool modelIoFullRetention;
+  bool showReasoning;
+  bool showTodos;
+  bool groupExplore;
+  bool groupTerminal;
+  bool groupChanges;
+  bool terminalInheritProfile;
+  bool taskAutoArchive;
+  int taskAutoArchiveDays;
+
+  /// null = never delete.
+  int? taskAutoDeleteDays;
+  String httpProxy;
+  String httpProxyNoProxy;
+  String httpProxyCaCertPath;
+  String terminalFontFamily;
+  String dataBaseDir;
+  bool memoryEnabled;
+
+  /// Master hooks switch (hub hooks/loadHooks `hooksEnabled`, legacy
+  /// disableAllHooks inverted). Persisted through onHooksEnabledToggle.
+  bool hooksEnabled;
+  bool browserControlEnabled;
+  bool allowInsecureCerts;
+  bool computerUseEnabled;
+  bool computerUseComposerEntry;
+  List<McpServerItem> mcpServers;
+  List<SkillItem> skills;
+
+  /// Skills list load state (host/skill-registry/listSkills via
+  /// shell/skills_hub.dart skillsListProvider); the section renders
+  /// connecting / loading / error + retry instead of an empty list that
+  /// may be a failed or in-flight fetch. Mapped by the app glue.
+  LoadState skillsLoad = const LoadState(LoadPhase.connecting);
+
+  /// Same load-state treatment for the remaining hub-backed lists (second
+  /// pass after skills): the app glue maps each provider through
+  /// loadStateOf so the sections can render connecting / loading /
+  /// error + retry instead of a misleading empty list.
+  LoadState subagentDefsLoad = const LoadState(LoadPhase.connecting);
+  LoadState providersListLoad = const LoadState(LoadPhase.connecting);
+  LoadState mcpServersLoad = const LoadState(LoadPhase.connecting);
+  LoadState mcpPendingPinsLoad = const LoadState(LoadPhase.connecting);
+  LoadState pluginsListLoad = const LoadState(LoadPhase.connecting);
+  LoadState storePluginsListLoad = const LoadState(LoadPhase.connecting);
+  LoadState pluginMarketplacesLoad = const LoadState(LoadPhase.connecting);
+
+  /// Commands / hooks / workspace hook-trust load states (resources_hub
+  /// commandsListProvider / hooksListProvider / hookTrustProvider). Same
+  /// reason as the seven above: a list that renders only the loaded value
+  /// can only show empty, and empty is indistinguishable from failed.
+  LoadState commandsLoad = const LoadState(LoadPhase.connecting);
+  LoadState hooksLoad = const LoadState(LoadPhase.connecting);
+  LoadState hookTrustLoad = const LoadState(LoadPhase.connecting);
+  LoadState usageLoad = const LoadState(LoadPhase.connecting);
+  List<CommandItem> commands;
+  List<HookItem> hooks;
+  List<PluginItem> plugins;
+  List<SubagentItem> subagents;
+  List<ProviderItem> providers;
+  List<MemoryFileItem> memoryFiles;
+  UsageSnapshot? usage;
+  List<ArchivedSession> archived;
+  List<ShortcutItem> shortcuts;
+  String? userName;
+  String appVersion;
+
+  /// Remote Database (2P Mode) profile (hub host/db-profile). The section
+  /// renders only while `dbProfile.availability.visible`. Hooks return an
+  /// error text or null; save returns the fresh bundle.
+  DbProfileBundle? dbProfile;
+  Future<({String? error, DbProfileBundle? bundle})> Function(
+    DbProfileDraft draft,
+  )? onDbProfileSave;
+  Future<({String? error, DbLastTest? test})> Function(DbProfileDraft draft)?
+      onDbProfileTest;
+  Future<String?> Function()? onDbProfileClear;
+
+  /// Apply a mutation and notify. Call sites pass the app-service write too.
+  /// Live-service hook (app layer): called when the user toggles a skill.
+  /// The row updates locally regardless; the app runs host/skills/setEnabled
+  /// and reloads on failure.
+  void Function(SkillItem item, bool enabled)? onSkillToggle;
+
+  /// Skills page (app layer, host/skill-registry). All optional; without a
+  /// hook the matching action is hidden (new/import) or local-only (delete
+  /// keeps the row removed locally, refresh is a no-op).
+  Future<void> Function()? onSkillsRefresh;
+  Future<String?> Function(SkillItem item)? onSkillDelete;
+  void Function()? onSkillCreate;
+  void Function()? onSkillImport;
+
+  /// Subagent definitions (app layer, host/subagents). Save gets the item
+  /// being edited (null = create); each returns an error text or null, and
+  /// the app reloads [subagents] afterwards. Without a hook the Add entry is
+  /// hidden and edits stay local.
+  Future<String?> Function(SubagentItem? editing, SubagentItem next)?
+  onSubagentSave;
+  Future<String?> Function(SubagentItem item)? onSubagentDelete;
+
+  /// Returns an error text, or null on success. On an error the page puts
+  /// the switch back and shows the text.
+  Future<String?> Function(SubagentItem item, bool enabled)? onSubagentToggle;
+
+  /// Live list state (app layer): first load in flight with nothing to show,
+  /// and the last load or action error. [onSubagentsRefresh] reloads.
+  bool subagentsLoading = false;
+  String? subagentsError;
+  Future<void> Function()? onSubagentsRefresh;
+
+  /// Model override for a built-in or plugin agent (null selection clears it
+  /// back to the default). Returns an error text or null; saved on change.
+  Future<String?> Function(SubagentItem item, SubagentModelSel? sel)?
+  onSubagentModelOverride;
+
+  /// Models the override control offers, and whether the list is still loading.
+  List<SubagentModelChoice> subagentModels = const [];
+  bool subagentModelsLoading = false;
+
+  /// Provider hooks (app layer, hub provider-settings). Each returns an error
+  /// text, or null on success; the app reloads [providers] afterwards.
+  Future<String?> Function(ProviderDraft d)? onProviderCreate;
+  Future<String?> Function(String id, ProviderDraft d)? onProviderSave;
+  Future<String?> Function(String id)? onProviderDelete;
+  Future<String?> Function(String providerId, String modelId)? onModelAdd;
+  Future<String?> Function(String providerId, String modelId)? onModelDelete;
+  Future<void> Function()? onProvidersRefresh;
+  Future<String?> Function(String providerId, String modelId, String label)?
+      onModelLabel;
+
+  /// Redesign hooks (app layer, hub provider-settings). All optional; without
+  /// a hook the edit stays local so the screen still works.
+  Future<String?> Function(String id, bool enabled)? onProviderSetEnabled;
+  Future<String?> Function(String providerId, String modelId, bool enabled)?
+      onModelSetEnabled;
+  Future<String?> Function(String providerId, List<String> modelIds)?
+      onModelReorder;
+
+  /// Connectivity test. Returns null on success, an error text otherwise.
+  /// Without a hook the row reports the provider-unavailable message.
+  Future<String?> Function(String providerId, String modelId)? onModelTest;
+
+  /// Persist model metadata (context window, modalities, reasoning).
+  Future<String?> Function(
+    String providerId,
+    String modelId,
+    ProviderModelMeta meta,
+  )?
+      onModelMetaSave;
+
+  /// Model discovery: returns the provider's model list, or null when the
+  /// backend has no discovery for this provider.
+  Future<List<DiscoveredModelItem>?> Function(String providerId)?
+      onModelsDiscover;
+
+  /// Remove the stored API key. Returns null on success, an error text
+  /// otherwise. Null hides the action (nothing can clear a key).
+  Future<String?> Function(String providerId, ProviderDraft draft)?
+      onProviderRemoveKey;
+
+  /// Discovery from the card's CURRENT (possibly unsaved) base URL, API
+  /// format and key, so Discover works before Save. Preferred over
+  /// [onModelsDiscover] when set; a thrown error's text is shown in the sheet.
+  Future<List<DiscoveredModelItem>?> Function(
+    String providerId,
+    ProviderDraft draft,
+  )?
+      onModelsDiscoverDraft;
+
+  /// Live template catalog override for the add-provider picker; null uses
+  /// the ship-time catalog in provider_catalog.dart.
+  List<ProviderTemplateItem>? providerTemplates;
+
+  /// Opens an external URL (the template's "Get API key" page). Without a
+  /// hook the link button is hidden.
+  Future<void> Function(String url)? onLaunchUrl;
+
+  /// All-files access: null hides the row (no plugin info yet).
+  bool? allFilesAccess;
+  Future<void> Function()? onRequestAllFiles;
+
+  /// Archives (app layer): unarchive one session by id / all of them.
+  Future<void> Function(String id)? onUnarchive;
+  Future<void> Function()? onUnarchiveAll;
+
+  /// MCP servers (app layer, hub mcp-sync): persist an add/edit. The row
+  /// updates locally as connecting; the app runs saveMcpToUserDirectory and
+  /// reloads statuses from mcp/list. Returns an error text, or null.
+  Future<String?> Function(McpServerItem item, Map<String, Object?> config)?
+      onMcpSave;
+
+  /// Row switch (reference: mcp-sync set-enabled), delete (mcp-sync delete
+  /// action), header refresh (re-run mcp/list). Error text or null.
+  void Function(McpServerItem item, bool enabled)? onMcpToggle;
+  Future<String?> Function(McpServerItem item)? onMcpDelete;
+  Future<void> Function()? onMcpRefresh;
+
+  /// Withheld MCP tools (host/mcp-pins/pending). Approve releases them to
+  /// the live runtime (host/mcp-pins/approveLive); names == null approves
+  /// every pending tool of the server. Returns an error text or null.
+  List<McpPendingPinItem> mcpPendingPins = const [];
+  Future<String?> Function(String server, List<String>? names)?
+      onMcpPinApprove;
+  Future<void> Function()? onMcpPinsRefresh;
+
+  /// Plugin rows (plugins/setEnabled, plugins/uninstall, plugins/update)
+  /// plus the store entry. Uninstall/update return an error text or null.
+  void Function(PluginItem item, bool enabled)? onPluginToggle;
+
+  /// Store page: available plugins and marketplace sources from
+  /// plugins/overview. Install adds to the installed list; marketplace
+  /// add/remove/refresh return an error text or null.
+  List<StorePluginItem> availablePlugins = const [];
+  List<PluginMarketplaceItem> marketplaces = const [];
+  Future<String?> Function(StorePluginItem item)? onPluginInstall;
+  Future<String?> Function(String source)? onMarketplaceAdd;
+  Future<String?> Function(PluginMarketplaceItem item)? onMarketplaceRemove;
+  Future<String?> Function(PluginMarketplaceItem item)? onMarketplaceRefresh;
+  Future<void> Function()? onStoreRefresh;
+  Future<String?> Function(PluginItem item)? onPluginUninstall;
+  Future<String?> Function(PluginItem item)? onPluginUpdate;
+  Future<void> Function()? onPluginsRefresh;
+
+  /// Commands (app layer, hub commands channel: listAll / writeCommandFile
+  /// / updateCommandFile / deleteCommandFile / setCommandEnabled). Save
+  /// gets the item being edited (null = create) and returns an error text
+  /// or null; the app reloads [commands] afterwards. Without hooks the
+  /// section is read-only.
+  Future<void> Function()? onCommandsRefresh;
+  Future<String?> Function(CommandItem? editing, CommandItem next)?
+  onCommandSave;
+  Future<String?> Function(CommandItem item)? onCommandDelete;
+  void Function(CommandItem item, bool enabled)? onCommandToggle;
+
+  /// Hooks (app layer, hub hooks channel: loadHooks / saveHooks). Same
+  /// contract as commands; toggle re-saves the whole list with the row
+  /// flipped and returns an error text or null.
+  Future<void> Function()? onHooksRefresh;
+  Future<String?> Function(HookItem? editing, HookItem next)? onHookSave;
+  Future<String?> Function(HookItem item)? onHookDelete;
+  Future<String?> Function(HookItem item, bool enabled)? onHookToggle;
+
+  /// Master hooks switch (legacy disableAllHooks, inverted).
+  void Function(bool enabled)? onHooksEnabledToggle;
+
+  /// Workspace hook trust (hub hooks workspaceStatus / trust /
+  /// revokeTrust). Empty list hides the trust notice.
+  List<HookTrustItem> workspaceHookTrust = const [];
+  Future<void> Function()? onHookTrustRefresh;
+  Future<String?> Function(HookTrustItem item)? onHookTrustGrant;
+  Future<String?> Function(HookTrustItem item)? onHookTrustRevoke;
+
+  /// Memory page: the switch persists (app KV) and notifies the consumer;
+  /// the viewer reloads through [onMemoryRefresh]. While onMemoryRefresh
+  /// is null the refresh action is hidden (no hub memory channel yet).
+  void Function(bool enabled)? onMemoryEnabledChanged;
+  Future<void> Function()? onMemoryRefresh;
+
+  /// Browser control switch: toggles the browser-use plugin through
+  /// plugins/setPluginEnabled (reference BrowserSettingsSection). Returns
+  /// an error text or null. [onAllowInsecureCertsChanged] persists the
+  /// embedded-browser cert switch. Import / clear actions render only
+  /// when their hook exists (no channel on the phone).
+  Future<String?> Function(bool enabled)? onBrowserControlChanged;
+  void Function(bool enabled)? onAllowInsecureCertsChanged;
+  Future<String?> Function()? onBrowserImport;
+  Future<String?> Function()? onBrowserClearCache;
+  Future<String?> Function()? onBrowserClearAll;
+
+  /// Computer use: the master switch toggles the zcode-cua plugin through
+  /// plugins/setPluginEnabled; the composer entry switch persists
+  /// separately (reference ComputerUseSection). [cuaPermissions] is the
+  /// live macOS probe result; empty hides the permission group.
+  Future<String?> Function(bool enabled)? onComputerUseChanged;
+  void Function(bool enabled)? onComputerUseComposerEntryChanged;
+  List<CuaPermissionItem> cuaPermissions = const [];
+
+  /// Max concurrent subagents (1..16). The app persists it and pushes it to
+  /// the engine from [onSubagentMaxConcurrentChanged].
+  int subagentMaxConcurrent;
+  void Function(int value)? onSubagentMaxConcurrentChanged;
+  void setSubagentMaxConcurrent(int v) {
+    final n = v.clamp(1, 16);
+    if (n == subagentMaxConcurrent) return;
+    subagentMaxConcurrent = n;
+    notifyListeners();
+    onSubagentMaxConcurrentChanged?.call(n);
+  }
+
+  void update(void Function(SettingsController s) mutate) {
+    mutate(this);
+    notifyListeners();
+  }
+
+  /// Deterministic data for goldens and the emulator preview.
+  factory SettingsController.fixture() => SettingsController(
+    userName: 'Ahmed',
+    appVersion: '3.16.2',
+    // No placeholder rows: the page renders the live mcp-sync + mcp/list
+    // merge, and shows its empty state until the hub answers.
+    mcpServers: const [],
+    // No placeholder rows: the page renders the live skill-registry
+    // catalog, and shows its empty state until the hub answers.
+    skills: const [],
+    // No placeholder rows: the page renders the live commands/listAll
+    // catalog, and shows its empty state until the hub answers.
+    commands: const [],
+    // No placeholder rows: the page renders the live hooks/loadHooks list,
+    // and shows its empty state until the hub answers.
+    hooks: const [],
+    // No placeholder rows: the page renders the live plugins/overview
+    // list, and shows its empty state until the hub answers.
+    plugins: const [],
+    subagents: const [
+      SubagentItem(
+        name: 'code-reviewer',
+        description: 'Reviews diffs and flags risks.',
+        toolsCount: 8,
+      ),
+      SubagentItem(
+        name: 'explorer',
+        description: 'Read-only codebase exploration.',
+        builtIn: true,
+      ),
+      SubagentItem(name: 'planner', builtIn: true, toolsCount: 5),
+    ],
+    providers: const [
+      ProviderItem(
+        id: 'reev',
+        name: 'Reev',
+        status: ProviderStatus.connected,
+        builtIn: true,
+        models: ['reev-4', 'reev-4-mini'],
+      ),
+      ProviderItem(
+        id: 'openrouter',
+        name: 'OpenRouter',
+        status: ProviderStatus.connected,
+        baseUrl: 'https://openrouter.ai/api/v1',
+        models: ['anthropic/claude', 'meta/llama'],
+      ),
+      ProviderItem(
+        id: 'local',
+        name: 'Local',
+        status: ProviderStatus.notConfigured,
+        baseUrl: 'http://127.0.0.1:11434/v1',
+      ),
+    ],
+    // No placeholder rows: the viewer lists the real memory catalog once
+    // a source exists, and shows its empty state until then.
+    memoryFiles: const [],
+    usage: const UsageSnapshot(
+      totalTokens: 18420000,
+      peakTokens: 2310000,
+      currentStreak: 6,
+      longestStreak: 21,
+      cacheHitRate: 0.74,
+      daily: [12, 30, 22, 48, 10, 0, 64, 70, 35, 52, 18, 40, 88, 61],
+    ),
+    archived: const [
+      ArchivedSession(title: 'Fix login redirect', archivedAt: '2026-11-20'),
+      ArchivedSession(
+        title: 'Migrate settings to Flutter',
+        archivedAt: '2026-11-25',
+      ),
+    ],
+    shortcuts: const [
+      ShortcutItem(command: 'New session', binding: 'Ctrl+N'),
+      ShortcutItem(command: 'Open settings', binding: 'Ctrl+,'),
+      ShortcutItem(command: 'Toggle sidebar', binding: 'Ctrl+B'),
+    ],
+  )
+  // A fixture that provides a list is a completed load by definition:
+  // every hub-backed load state seeds ready so a section opened on the
+  // default fixture renders its rows or its empty state, never a spinner
+  // that animates forever and times pumpAndSettle out.
+  ..skillsLoad = const LoadState(LoadPhase.ready)
+  ..subagentDefsLoad = const LoadState(LoadPhase.ready)
+  ..providersListLoad = const LoadState(LoadPhase.ready)
+  ..mcpServersLoad = const LoadState(LoadPhase.ready)
+  ..mcpPendingPinsLoad = const LoadState(LoadPhase.ready)
+  ..pluginsListLoad = const LoadState(LoadPhase.ready)
+  ..usageLoad = const LoadState(LoadPhase.ready)
+  ..storePluginsListLoad = const LoadState(LoadPhase.ready)
+  ..pluginMarketplacesLoad = const LoadState(LoadPhase.ready)
+  ..commandsLoad = const LoadState(LoadPhase.ready)
+  ..hooksLoad = const LoadState(LoadPhase.ready)
+  ..hookTrustLoad = const LoadState(LoadPhase.ready);
+}
+
+/// Maps one `host/skill-registry/listSkills` response row to a [SkillItem].
+/// The registry (backend skill_registry.rs `installed()` + `load_bundle()`)
+/// is the catalog of record: it carries the 51-skill builtin bundle plus
+/// user/workspace skills, keyed on the home dir, so it answers without an
+/// active workspace. App glue (shell/skills_hub.dart) calls this so the
+/// page and its tests share one mapping.
+SkillItem skillItemFromRegistryRow(Map e) {
+  String str(String k) => '${e[k] ?? ''}';
+  return SkillItem(
+    id: str('id'),
+    name: str('name').isEmpty ? str('id') : str('name'),
+    description: str('description').isEmpty ? null : str('description'),
+    scope: switch (str('scope')) {
+      'builtin' => 'builtin',
+      'workspace' => 'workspace',
+      'plugin' => 'plugin',
+      _ => 'user',
+    },
+    enabled: e['enabled'] != false,
+    version: str('version'),
+    author: str('author'),
+    installPath: str('installPath'),
+    installState: str('installState').isEmpty ? 'ready' : str('installState'),
+    skillClass: str('skillClass').isEmpty ? 'a' : str('skillClass'),
+    builtIn: e['builtin'] == true,
+    // The hub sends both keys on every row (strings on plugin rows, JSON
+    // null elsewhere) - plain null-to-empty coercion, no presence check.
+    pluginId: str('pluginId'),
+    pluginName: str('pluginName'),
+  );
+}
+
+/// Maps the `skills` array of a listSkills response.
+List<SkillItem> skillItemsFromRegistryRows(List rows) => [
+  for (final e in rows)
+    if (e is Map) skillItemFromRegistryRow(e),
+];
+
+/// Maps one commands/listAll row to a [CommandItem]. BE-confirmed row
+/// shape (2026-12-03): the path key is filePath (skill rows are built with
+/// path internally and the merge maps them to filePath), and prompt is
+/// present on command-source rows only, never on skill or runtime rows.
+CommandItem commandItemFromHub(Map e) {
+  String str(String k) => '${e[k] ?? ''}';
+  var scope = str('scope');
+  if (scope.isEmpty) scope = str('source');
+  if (scope.isEmpty) scope = 'user';
+  return CommandItem(
+    name: str('name'),
+    description: str('description').isEmpty ? null : str('description'),
+    argumentHint: str('argumentHint'),
+    prompt: str('prompt'),
+    enabled: e['enabled'] != false,
+    filePath: str('filePath'),
+    scope: scope,
+    scopeIsWorkspace: scope == 'workspace',
+    pluginName: str('plugin').isEmpty ? null : str('plugin'),
+    // Reference isEditableUserCommand: only user/workspace commands from
+    // the zcode source open the form.
+    editable:
+        (scope == 'user' || scope == 'workspace') && str('source') != 'agents',
+  );
+}
+
+/// Maps one hooks/loadHooks row to a [HookItem], keeping the raw row for
+/// the save round-trip. BE-confirmed keys (hooks::from_legacy, 2026-12-03):
+/// id, event, matcher?, type, command, url?, headers?, prompt?, builtin?,
+/// params?, args?, async?, shell?, statusMessage?, timeout? (seconds),
+/// enabled (default true). command is always present and may be empty, so
+/// its absence is not a signal. Keys the form does not edit (url, headers,
+/// prompt, builtin, params, id) stay in raw and round-trip through
+/// hookItemToHub.
+HookItem hookItemFromHub(Map e) {
+  String str(String k) => '${e[k] ?? ''}';
+  final raw = <String, Object?>{
+    for (final k in e.keys) '$k': e[k],
+  };
+  final t = str('type');
+  return HookItem(
+    event: str('event').isEmpty ? 'PreToolUse' : str('event'),
+    matcher: str('matcher'),
+    type: t == 'command' ? 'command' : 'process',
+    command: str('command'),
+    args: e['args'] is List
+        ? [for (final a in e['args'] as List) '$a']
+        : const [],
+    // A legacy boolean `shell: true` stays in raw and round-trips; the
+    // form only edits the string form.
+    shell: e['shell'] is String ? e['shell'] as String : '',
+    runAsync: e['async'] == true,
+    timeout: (e['timeout'] as num?)?.toInt(),
+    statusMessage: str('statusMessage'),
+    custom:
+        e['custom'] is Map ? (e['custom'] as Map).cast<String, Object?>() : null,
+    enabled: e['enabled'] != false,
+    scopeIsWorkspace: str('scope') == 'workspace',
+    raw: raw,
+  );
+}
+
+/// Serializes a [HookItem] for hooks/saveHooks. Starts from the hub row
+/// the hook was loaded from ([HookItem.raw]) so keys the form does not
+/// edit survive the round-trip, then overlays the edited fields. A field
+/// the user cleared is removed, which is the edit itself.
+Map<String, Object?> hookItemToHub(HookItem h) {
+  final out = <String, Object?>{...h.raw};
+  out['event'] = h.event;
+  if (h.matcher.isEmpty) {
+    out.remove('matcher');
+  } else {
+    out['matcher'] = h.matcher;
+  }
+  out['type'] = h.type;
+  out['command'] = h.command;
+  if (h.type == 'process') {
+    if (h.args.isEmpty) {
+      out.remove('args');
+    } else {
+      out['args'] = h.args;
+    }
+    out.remove('async');
+    out.remove('shell');
+  } else {
+    out.remove('args');
+    if (h.runAsync) {
+      out['async'] = true;
+    } else {
+      out.remove('async');
+    }
+    if (h.shell.isNotEmpty) {
+      out['shell'] = h.shell;
+    } else if (h.raw['shell'] is! bool) {
+      out.remove('shell');
+    }
+  }
+  out['timeout'] = h.timeout ?? 60;
+  if (h.statusMessage.isEmpty) {
+    out.remove('statusMessage');
+  } else {
+    out['statusMessage'] = h.statusMessage;
+  }
+  if (h.custom == null) {
+    out.remove('custom');
+  } else {
+    out['custom'] = h.custom;
+  }
+  out['enabled'] = h.enabled;
+  return out;
+}
+
+/// Maps one hooks/workspaceStatus row to a [HookTrustItem]. The row shape
+/// (hook_trust::status) is not in the audited tarball; digest and trusted
+/// are defensive across the plausible keys.
+/// Maps one hooks workspaceStatus row to a [HookTrustItem]. BE-confirmed
+/// row shape (2026-12-03): the digest key is hookDeclarationDigest and the
+/// state key is trustState with exactly trusted | untrusted | storeInvalid.
+/// An invalid trust store reports storeInvalid for every hook and nothing
+/// runs, so anything but 'trusted' renders as not trusted.
+HookTrustItem hookTrustItemFromHub(Map e) {
+  String str(String k) => '${e[k] ?? ''}';
+  return HookTrustItem(
+    digest: str('hookDeclarationDigest'),
+    trusted: str('trustState') == 'trusted',
+    event: str('event'),
+    command: str('command'),
+  );
+}
+
+/// Merges one persisted mcp-sync server row with its live mcp/list status
+/// snapshot into an [McpServerItem]. This is the shipping mapping: app glue
+/// (shell/mcp_hub.dart) calls it, and the section tests drive it with the
+/// exact backend payload shapes.
+///
+/// Backend shapes (cited):
+/// - mcp-sync loadMcpFromUserDirectory (reev-extensions rpc.rs:800):
+///   {name, config, enabled, source ("zcode"|"agents"), path}
+/// - mcp/list statuses (reev-android mcp_status.rs Snap::to_json:65):
+///   {status, transport, toolCount, updatedAt, error?, failureKind?};
+///   status in connected|connecting|failed|disabled|disconnected;
+///   failureKind in runtime_unavailable|process_start_failed|
+///   connection_timeout|not_authenticated|connection_failed.
+McpServerItem mcpServerItemFromHub(Map server, Map snap) {
+  final config = server['config'] is Map ? server['config'] as Map : const {};
+  String str(Map m, String k) => '${m[k] ?? ''}';
+  final t = str(config, 'type');
+  final snapStatus = str(snap, 'status');
+  final enabled = server['enabled'] != false;
+  final failureKind = snap['failureKind'] as String?;
+  return McpServerItem(
+    name: str(server, 'name'),
+    type: snap['transport'] is String && (snap['transport'] as String).isNotEmpty
+        ? snap['transport'] as String
+        : (t == 'http' || t == 'sse')
+            ? t
+            : 'stdio',
+    status: switch (snapStatus) {
+      'connected' => McpStatus.connected,
+      'connecting' => McpStatus.connecting,
+      'failed' => failureKind == 'not_authenticated'
+          ? McpStatus.needsAuth
+          : McpStatus.failed,
+      // No snapshot yet: an enabled server is attempting a connect.
+      '' => enabled ? McpStatus.connecting : McpStatus.disabled,
+      _ => McpStatus.disabled,
+    },
+    toolCount: (snap['toolCount'] as num?)?.toInt() ?? 0,
+    error: snap['error'] as String?,
+    failureKind: failureKind,
+    command: str(config, 'command'),
+    args: config['args'] is List
+        ? (config['args'] as List).join(' ')
+        : str(config, 'args'),
+    url: str(config, 'url'),
+    rawConfig: Map.unmodifiable(config),
+    enabled: enabled,
+    // Reference canEdit: only zcode-source servers open the form.
+    editable: str(server, 'source') != 'agents',
+  );
+}

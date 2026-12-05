@@ -1,0 +1,88 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart' show Provider;
+import 'package:reev_state/reev_state.dart';
+
+/// Result of a sendText: the outcome plus, for UI-owned slash commands, the
+/// client action the hub intercepted (delta-39 clientAction contract).
+class SendResult {
+  const SendResult(this.outcome, {this.clientAction, this.sessionId});
+  final SendOutcome outcome;
+
+  /// UI-owned slash command intercepted hub-side before the engine (no turn
+  /// started): {type: 'openReview'|'openModelPicker', sessionId, ...}.
+  /// Unknown types must be ignored (additive contract).
+  final Map<String, dynamic>? clientAction;
+
+  /// Canonical session id reported by the ACK. When a send went to a
+  /// prewarmed draft id the hub may promote it here; callers adopt it
+  /// (draft -> real alias) so stop/mailbox/followup hit the real session.
+  final String? sessionId;
+}
+
+/// How the server resolved a submitted input.
+enum SendOutcome {
+  /// ACK accepted (or duplicate): the input is owned by the server.
+  accepted,
+
+  /// Rejected by the authority (draft is restored).
+  blocked,
+
+  /// Held queue: user must choose clear/keep first (draft is restored).
+  confirmationRequired,
+}
+
+/// `heldQueueDisposition` of the v4 sendText command.
+enum HeldDisposition { clearQueueAndSend, keepQueueAndSend }
+
+/// Where an input should go while the session is busy.
+enum Delivery { startNow, queue, guide }
+
+class SendTextRequest {
+  const SendTextRequest({
+    required this.commandId,
+    required this.sessionId,
+    required this.text,
+    this.mention,
+    this.modelSelection,
+    this.attachmentRefs = const [],
+    this.delivery,
+    this.heldDisposition,
+    this.expectedHeldQueueItemIds,
+  });
+  final String commandId;
+  final String? sessionId; // null = draft task (first send)
+  final String text;
+  final Map<String, dynamic>? mention;
+  final Map<String, dynamic>? modelSelection;
+  final List<String> attachmentRefs;
+  final Delivery? delivery;
+  final HeldDisposition? heldDisposition;
+  final List<String>? expectedHeldQueueItemIds;
+}
+
+class FileHit {
+  const FileHit(this.path, {this.isDirectory = false});
+  final String path;
+  final bool isDirectory;
+  String get name => path.split('/').where((s) => s.isNotEmpty).lastOrNull ?? path;
+}
+
+/// What the composer needs from the app/transport. The real implementation
+/// sits on the v4 command channel of reev_state's WS transport; tests use fakes.
+abstract class ComposerPort {
+  String newCommandId();
+
+  /// Resolves once the authority ACKs. May throw on transport failure
+  /// (the command is then still unsettled, see [ComposerFlow]).
+  Future<SendResult> sendText(SendTextRequest r);
+
+  Future<void> stop(String sessionId);
+
+  Future<List<FileHit>> searchFiles(String workspacePath, String query);
+
+  /// Starts (or retries) an upload and reports through
+  /// [attachmentUploadsProvider]; returns the server ref when done.
+  Future<String> uploadAttachment(String id, String name, void Function(double) onProgress);
+}
+
+final composerPortProvider = Provider<ComposerPort>(
+    (ref) => throw UnimplementedError('override composerPortProvider'));

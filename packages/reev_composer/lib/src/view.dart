@@ -1,0 +1,1073 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:reev_design/reev_design.dart';
+import 'package:reev_l10n/reev_l10n.dart';
+import 'package:reev_state/reev_state.dart' hide Row;
+
+import 'catalog.dart';
+import 'context_usage.dart';
+import 'flow.dart';
+import 'model_menu.dart';
+import 'pill_menu.dart';
+import 'port.dart';
+import 'suggestions.dart';
+
+/// All user-visible strings (localized by the app).
+/// The composer's red send-failure line. 'blocked' and the two known causes
+/// have their own strings; anything else is the generic line plus the raw
+/// technical reason in parentheses (isolated so it stays LTR inside Arabic).
+String sendErrorText(ComposerLabels l, String? error, String? detail) {
+  switch (error) {
+    case 'blocked':
+      return l.blocked;
+    case 'connection':
+      return l.connectionLost;
+    case 'noWorkspace':
+      return l.noWorkspace;
+    case 'noThought':
+      return l.chooseThought;
+    default:
+      final d = detail?.trim();
+      return d == null || d.isEmpty ? l.sendFailed : '${l.sendFailed} (\u2066$d\u2069)';
+  }
+}
+
+class ComposerLabels {
+  const ComposerLabels({
+    required this.hint,
+    required this.send,
+    required this.stop,
+    required this.attach,
+    required this.remove,
+    required this.failed,
+    required this.model,
+    required this.provider,
+    required this.thought,
+    required this.heldTitle,
+    required this.heldClear,
+    required this.heldKeep,
+    required this.heldCancel,
+    required this.sendFailed,
+    required this.blocked,
+    required this.connectionLost,
+    required this.noWorkspace,
+    required this.chooseThought,
+    required this.chooseLevel,
+    required this.titles,
+    required this.contextTitle,
+    required this.contextDescription,
+    required this.contextUsage,
+    this.queueHint,
+  });
+
+  /// Placeholder while a turn runs (old app: "Keep typing to queue ...").
+  /// Null keeps [hint].
+  final String? queueHint;
+  final SuggestionTitles titles;
+  final String contextTitle, contextDescription;
+  final String Function(String used, int total) contextUsage;
+  final String hint, send, stop, attach, model, provider, thought;
+
+  /// Whole strings per file name: "Remove {name}" and "{name}, failed".
+  final String Function(String name) remove, failed;
+  final String heldTitle, heldClear, heldKeep, heldCancel, sendFailed, blocked;
+
+  /// Send-failure lines: socket/runtime down (the flow retries when it can
+  /// prove nothing was sent) and a draft with no workspace folder.
+  final String connectionLost, noWorkspace;
+
+  /// Standing state before a send: the model exposes thinking levels and the
+  /// selection has none (reference: submission is refused until one is set).
+  final String chooseThought;
+
+  /// Short form of [chooseThought] for the toolbar pill, which has one line.
+  final String chooseLevel;
+}
+
+/// ReevComposer wired to reev_state: draft persistence, optimistic send,
+/// Stop (button + Esc), `@`/`/` suggestions, provider/model/thought toolbar,
+/// attachment strip and the held-queue confirmation.
+class ReevComposerView extends ConsumerStatefulWidget {
+  const ReevComposerView({
+    super.key,
+    required this.composerKey,
+    required this.labels,
+    this.onAttach,
+    this.focusNode,
+    this.accessControl,
+    this.header,
+    this.cardStyle,
+    this.onClientAction,
+    this.onSent,
+    this.onManageModels,
+    this.onModelMenuOpened,
+  });
+
+  /// Fired when the model menu opens. The app refreshes its live model
+  /// catalog here, so reasoning levels saved in the model editor appear in
+  /// this session instead of after a force-stop.
+  final VoidCallback? onModelMenuOpened;
+  final ComposerKey composerKey;
+
+  /// Opens model/provider settings. Shown as a "Manage models" entry in the
+  /// model menu, and as the model control itself while no model is available
+  /// (no providers configured), so the picker is never missing.
+  final VoidCallback? onManageModels;
+  final ComposerLabels labels;
+
+  /// Access-mode selector control (user ruling 7:34), supplied by the owning
+  /// surface: an anchored dropdown, not a sheet. Rendered at the start of the
+  /// toolbar row when non-null.
+  final Widget? accessControl;
+
+  /// Row above the field inside the composer card (project selector).
+  final Widget? header;
+
+  /// Flat card override (phone home); null keeps the glass card.
+  final ReevComposerCardStyle? cardStyle;
+
+  /// Opens the platform picker; the app then calls
+  /// `composerFlowProvider(key).notifier.addAttachment(id, name)`.
+  final VoidCallback? onAttach;
+  final FocusNode? focusNode;
+
+  /// Delta-39: invoked with the hub-intercepted client action
+  /// ({type: 'openReview'|'openModelPicker', ...}) after a UI-owned slash
+  /// command is submitted. Unknown types must be ignored by the handler.
+  final void Function(Map<String, dynamic> action)? onClientAction;
+
+  /// Invoked after a submit is ACCEPTED, with the composer's session id
+  /// (null when the draft send went out as createSession without a prewarmed
+  /// id). Owning surfaces use it for post-send navigation (original mobile:
+  /// home opens the new task on first send).
+  final void Function(String? sessionId)? onSent;
+
+  @override
+  ConsumerState<ReevComposerView> createState() => _State();
+}
+
+class _State extends ConsumerState<ReevComposerView> {
+  late final FlowComposerController _c;
+  late ComposerSuggestionSource _src;
+  StreamSubscription<ComposerInsert>? _bus;
+  bool _syncing = false;
+  late ComposerDraftNotifier _draftN;
+  FocusNode? _ownedFocus;
+
+  ComposerKey get _k => widget.composerKey;
+
+  /// Effective field focus node: the host's when supplied, else one owned
+  /// here so the turn-end refocus has a stable target.
+  FocusNode get _focus => widget.focusNode ?? (_ownedFocus ??= FocusNode());
+
+  bool _focused = false;
+  void _onFocus() {
+    if (_focused != _focus.hasFocus && mounted) {
+      setState(() => _focused = _focus.hasFocus);
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _draftN = ref.read(composerDraftProvider(_k.scope).notifier);
+    _c = FlowComposerController(
+      text: ref.read(composerDraftProvider(_k.scope)).text,
+    );
+    _c.addListener(_onText);
+    _focus.addListener(_onFocus);
+    _src = _newSource();
+    _bus = ref.read(composerCommandBusProvider).inserts.listen(_onInsert);
+  }
+
+  ComposerSuggestionSource _newSource() => ComposerSuggestionSource(
+    workspacePath: _k.workspace.path,
+    port: ref.read(composerPortProvider),
+    commands: () =>
+        slashCommandsFrom(ref.read(workspaceConfigProvider(_k.workspace))),
+    onChanged: () {
+      _c.refresh();
+      _actionMenu?.markNeedsBuild();
+    },
+    titles: widget.labels.titles,
+    catalog: () => ref.read(mentionCatalogProvider),
+  );
+
+  // Original ChatPromptActionMenu: the "+" button opens the ADD menu
+  // (Attachments / Goal / Workflow + plugin and file previews) instead of
+  // going straight to the file picker.
+  OverlayEntry? _actionMenu;
+  final GlobalKey _anchorKey = GlobalKey();
+
+  void _toggleActionMenu() {
+    if (_actionMenu != null) {
+      _closeActionMenu();
+    } else {
+      _openActionMenu();
+    }
+  }
+
+  void _closeActionMenu() {
+    _actionMenu?.remove();
+    _actionMenu = null;
+  }
+
+  void _openActionMenu() {
+    final box = _anchorKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return;
+    final rect = box.localToGlobal(Offset.zero) & box.size;
+    // Prime the async file search; results arrive via onChanged ->
+    // markNeedsBuild while the menu is open.
+    _src.suggestionsFor('@', '');
+    _actionMenu = OverlayEntry(
+      builder: (context) {
+        final size = MediaQuery.sizeOf(context);
+        return Stack(
+          children: [
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: _closeActionMenu,
+                child: const SizedBox.expand(),
+              ),
+            ),
+            Positioned(
+              left: rect.left,
+              width: rect.width,
+              bottom: size.height - rect.top + 8,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: math.min(380, size.height * 0.45),
+                ),
+                child: _buildActionMenu(context),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+    Overlay.of(context).insert(_actionMenu!);
+  }
+
+  void _insertQuickCommand(String name) {
+    _closeActionMenu();
+    _c.insertChip(
+        ReevComposerChip(kind: ReevChipKind.command, label: name, id: name));
+  }
+
+  void _pickMenuSuggestion(ReevSuggestion s) {
+    if (!s.enabled) return;
+    _closeActionMenu();
+    _c.insertChip(s.chip);
+  }
+
+  Widget _buildActionMenu(BuildContext context) {
+    final colors = context.colors;
+    final l10n = Localizations.of<ReevL10n>(context, ReevL10n);
+    final addTitle = l10n?.chatComposerAddSection ?? 'Add';
+    final searching = l10n?.chatMentionCategoryLoading ?? 'Searching...';
+    // Reference: /goal only for a new session's empty draft; /workflow for
+    // any empty draft when the CLI catalog carries the command.
+    final emptyDraft = _c.text.isEmpty;
+    final addRows = <Widget>[
+      if (widget.onAttach != null)
+        _menuRow(
+          context,
+          icon: Icons.attach_file,
+          label: l10n?.chatComposerAttachment ?? 'Attachments',
+          onTap: () {
+            _closeActionMenu();
+            widget.onAttach?.call();
+          },
+        ),
+      if (emptyDraft && _k.sessionId == null)
+        _menuRow(
+          context,
+          icon: Icons.track_changes,
+          label: l10n?.chatGoalBannerLabel ?? 'Goal',
+          onTap: () => _insertQuickCommand('goal'),
+        ),
+      if (emptyDraft &&
+          _src.commands().any((c) =>
+              c.name.toLowerCase() == 'workflow' ||
+              (c.path?.toLowerCase() ?? '') == 'workflow'))
+        _menuRow(
+          context,
+          icon: Icons.account_tree_outlined,
+          label: l10n?.chatComposerAddWorkflow ?? 'Workflow',
+          onTap: () => _insertQuickCommand('workflow'),
+        ),
+    ];
+    final sugg = _src.suggestionsFor('@', '');
+    final plugins = sugg
+        .where((s) => s.group == widget.labels.titles.plugins)
+        .toList();
+    final files =
+        sugg.where((s) => s.group == widget.labels.titles.files).toList();
+    return Material(
+      color: colors.card,
+      elevation: 8,
+      borderRadius: context.shape.lgRadius,
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(
+            child: ListView(
+              shrinkWrap: true,
+              padding: const EdgeInsetsDirectional.symmetric(
+                  vertical: ReevSpacing.s1),
+              children: [
+          if (addRows.isNotEmpty) ...[
+            ReevPillList(label: addTitle, children: const []),
+            ...addRows,
+          ],
+          ReevPillList(label: widget.labels.titles.plugins, children: const []),
+          if (plugins.isEmpty)
+            _menuRow(context,
+                icon: Icons.extension_outlined, label: searching, onTap: null)
+          else
+            for (final s in plugins)
+              _menuRow(
+                context,
+                icon: Icons.extension_outlined,
+                label: s.chip.label,
+                subtitle: s.subtitle,
+                onTap: () => _pickMenuSuggestion(s),
+              ),
+          ReevPillList(label: widget.labels.titles.files, children: const []),
+          if (files.isEmpty)
+            _menuRow(context,
+                icon: Icons.insert_drive_file_outlined,
+                label: searching,
+                onTap: null)
+          else
+            for (final s in files)
+              _menuRow(
+                context,
+                icon: s.chip.id?.endsWith('/') == true
+                    ? Icons.folder_outlined
+                    : Icons.insert_drive_file_outlined,
+                label: s.chip.label,
+                subtitle: s.subtitle,
+                onTap: () => _pickMenuSuggestion(s),
+              ),
+              ],
+            ),
+          ),
+          // Original: the trigger shortcuts + search note sit at the bottom
+          // of the action menu, same as under the suggestion popup.
+          _menuFooter(context, l10n),
+        ],
+      ),
+    );
+  }
+
+  Widget _menuFooter(BuildContext context, ReevL10n? l10n) {
+    final colors = context.colors;
+    final type = context.typography;
+    final muted = reevLegibleText(
+      colors.foregroundSubtle,
+      colors.background,
+      colors.foreground,
+    );
+    Widget hint(String trigger, String label) => Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 22,
+              height: 22,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: colors.hover,
+                borderRadius: context.shape.smRadius,
+              ),
+              // Trigger glyphs are ASCII: pinned LTR inside RTL.
+              child: Directionality(
+                textDirection: TextDirection.ltr,
+                child: Text(trigger,
+                    style: type.xs.copyWith(color: colors.foregroundSubtle)),
+              ),
+            ),
+            const SizedBox(width: ReevSpacing.s1),
+            Text(label, style: type.sm.copyWith(color: muted)),
+          ],
+        );
+    return Padding(
+      padding: const EdgeInsetsDirectional.only(
+        start: ReevSpacing.s3,
+        end: ReevSpacing.s3,
+        top: ReevSpacing.s2,
+        bottom: ReevSpacing.s2,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: ReevSpacing.s4,
+            runSpacing: ReevSpacing.s1,
+            children: [
+              hint('@',
+                  l10n?.chatComposerContextShortcut ?? 'Add context'),
+              hint('/',
+                  l10n?.chatComposerCapabilityShortcut ??
+                      'Choose capabilities'),
+              hint(r'$',
+                  l10n?.chatComposerSkillShortcut ?? 'Choose skills'),
+            ],
+          ),
+          const SizedBox(height: ReevSpacing.s1),
+          Row(
+            children: [
+              Icon(Icons.info_outline,
+                  size: 14, color: colors.foregroundSubtle),
+              const SizedBox(width: ReevSpacing.s1),
+              Expanded(
+                child: Text(
+                  l10n?.chatComposerContextSearchHint ??
+                      'Type to search plugins, files, and chats',
+                  style: type.xs.copyWith(color: colors.foregroundSubtle),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _menuRow(
+    BuildContext context, {
+    required IconData icon,
+    required String label,
+    String? subtitle,
+    VoidCallback? onTap,
+  }) {
+    final colors = context.colors;
+    final type = context.typography;
+    return Semantics(
+      button: true,
+      enabled: onTap != null,
+      label: label,
+      child: InkWell(
+        onTap: onTap,
+        child: Container(
+          constraints:
+              const BoxConstraints(minHeight: ReevSpacing.minTouchTarget),
+          padding: const EdgeInsetsDirectional.symmetric(
+              horizontal: ReevSpacing.s3),
+          child: Row(
+            children: [
+              Icon(icon, size: 18, color: colors.foregroundSubtle),
+              const SizedBox(width: ReevSpacing.s2),
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: type.sm.copyWith(color: colors.foreground),
+                ),
+              ),
+              if (subtitle != null)
+                Flexible(
+                  child: Text(
+                    subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: type.xs.copyWith(color: colors.foregroundSubtle),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  void didUpdateWidget(ReevComposerView old) {
+    super.didUpdateWidget(old);
+    if (old.composerKey.workspace != _k.workspace) {
+      _src.dispose();
+      _src = _newSource();
+    }
+    if (old.composerKey.scope != _k.scope) {
+      _draftN.flush();
+      _draftN = ref.read(composerDraftProvider(_k.scope).notifier);
+      _setControllerText(ref.read(composerDraftProvider(_k.scope)).text);
+    }
+  }
+
+  @override
+  void dispose() {
+    _bus?.cancel();
+    _closeActionMenu();
+    _src.dispose();
+    _draftN.flush();
+    _c.removeListener(_onText);
+    _focus.removeListener(_onFocus);
+    _c.dispose();
+    _ownedFocus?.dispose();
+    super.dispose();
+  }
+
+  void _onText() {
+    if (_syncing) return;
+    final t = _c.plainText;
+    if (t != ref.read(composerDraftProvider(_k.scope)).text) {
+      ref.read(composerDraftProvider(_k.scope).notifier).setText(t);
+    }
+  }
+
+  void _setControllerText(String t) {
+    if (_c.plainText == t) return;
+    _syncing = true;
+    _c.value = TextEditingValue(
+      text: t,
+      selection: TextSelection.collapsed(offset: t.length),
+    );
+    _syncing = false;
+  }
+
+  void _onInsert(ComposerInsert i) {
+    final n = ref.read(composerDraftProvider(_k.scope).notifier);
+    final cur = _c.plainText;
+    if (i.mode == 'prepend-if-missing') {
+      if (cur.contains(i.text)) return;
+      n.update((d) => d.copyWith(text: '${i.text}$cur', mention: i.mention));
+    } else {
+      n.update((d) => d.copyWith(text: i.text, mention: i.mention));
+    }
+    _setControllerText(ref.read(composerDraftProvider(_k.scope)).text);
+  }
+
+  /// Opened by the host through [composerModelMenuProvider] (the model-config
+  /// banner's action) as well as by the user tapping the pill.
+  final _modelMenuKey = GlobalKey<PopupMenuButtonState<String>>();
+
+  void _pickModel(ModelCatalog catalog, ComposerDraftNotifier draftN, ModelOption m) {
+    draftN.selectModel(catalog, m);
+    final sid = _k.sessionId;
+    if (sid == null) return;
+    final t = ref.read(composerDraftProvider(_k.scope)).modelSelection?['thought'];
+    unawaited(commitModelConfig(ref, sid, m, thoughtIndex: t is int ? t : null));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l = widget.labels;
+    final draft = ref.watch(composerDraftProvider(_k.scope));
+    final uploads = ref.watch(attachmentUploadsProvider(_k.scope));
+    final flowState = ref.watch(composerFlowProvider(_k));
+    final flow = ref.read(composerFlowProvider(_k).notifier);
+    // Delta-39: surface hub-intercepted slash-command actions to the app.
+    ref.listen(composerFlowProvider(_k), (prev, next) {
+      final a = next.clientAction;
+      if (a != null && a != prev?.clientAction) {
+        flow.clearClientAction();
+        widget.onClientAction?.call(a);
+      }
+    });
+    final catalog = ref.watch(sessionModelCatalogProvider(_k.sessionId));
+    final settings = _k.sessionId == null
+        ? null
+        : ref.watch(conversationProvider(_k.sessionId!)
+            .select((s) => s.snapshot?.rest['settings']));
+    // Keep the conversation subscribed so canStop / routing stay live.
+    if (_k.sessionId != null) {
+      ref.watch(conversationProvider(_k.sessionId!));
+      // Turn end (canStop true -> false). Emulator finding: text typed right
+      // after a reply can die because the field lost focus while the soft
+      // keyboard stayed open. Re-focus only when the keyboard is still up —
+      // never pop it up unprompted (the reference skips autofocus on mobile).
+      ref.listen(
+          conversationProvider(_k.sessionId!).select((s) {
+            final c = s.snapshot?.rest['control'];
+            return c is Map && c['canStop'] == true;
+          }), (was, now) {
+        if (was == true && !now) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || _focus.hasFocus) return;
+            if (MediaQuery.viewInsetsOf(context).bottom > 0) {
+              _focus.requestFocus();
+            }
+          });
+        }
+      });
+    }
+    ref.watch(workspaceConfigProvider(_k.workspace));
+
+    // Draft changed under us (cleared by send, restored on failure, loaded).
+    if (draft.text != _c.plainText) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted)
+          _setControllerText(ref.read(composerDraftProvider(_k.scope)).text);
+      });
+    }
+
+    final sel = resolveSelection(
+        catalog, draft.modelSelection ?? currentSelectionFromSettings(settings, catalog));
+    final draftN = ref.read(composerDraftProvider(_k.scope).notifier);
+    final usage = _k.sessionId == null
+        ? null
+        : ref.watch(
+            taskRuntimeProvider(
+              TaskKey(_k.workspace, _k.sessionId!),
+            ).select((r) => r.usage),
+          );
+    final items = <Widget>[
+      ComposerContextUsage(
+        usage: usage,
+        title: l.contextTitle,
+        description: l.contextDescription,
+        semanticLabel: l.contextUsage,
+        showEmpty: widget.cardStyle?.compactModelGlyph == true,
+      ),
+      if (sel != null)
+        Builder(
+          builder: (_) {
+            final multi = catalog.providers.length > 1;
+            String prov(String id) =>
+                catalog.providers.firstWhere((p) => p.id == id).label;
+            final cur = catalog
+                .modelsOf(sel.providerId)
+                .firstWhere((m) => m.id == sel.modelId);
+            final all = [
+              for (final p in catalog.providers) ...catalog.modelsOf(p.id),
+            ];
+            const manageValue = '__manage_models__';
+            final manageLabel = Localizations.of<ReevL10n>(context, ReevL10n)
+                ?.chatToolbarModelManageModels;
+            // Provider groups, like the reference menu. The thinking level is
+            // its own pill beside this one, never a row in this menu.
+            final st = widget.cardStyle;
+            // The banner's action opens this menu, so the host needs a handle.
+            ref.read(composerModelMenuProvider(_k)).open = () {
+              final st = _modelMenuKey.currentState;
+              if (st != null) st.showButtonMenu();
+            };
+            return ComposerPillMenu<String>(
+              menuKey: _modelMenuKey,
+              onOpened: () {
+                widget.onModelMenuOpened?.call();
+                // Re-register: the menu may have opened from the host while
+                // the pill was rebuilt.
+                ref.read(composerModelMenuProvider(_k)).open = () {
+                  final st = _modelMenuKey.currentState;
+                  if (st != null) st.showButtonMenu();
+                };
+              },
+              semanticLabel: l.model,
+              selected: '${sel.providerId}|${sel.modelId}',
+              triggerLabel: cur.label,
+              labelStyle: st?.toolbarFontSize == null
+                  ? null
+                  : Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      fontSize: st!.toolbarFontSize,
+                      color: st.toolbarTextColor),
+              chevronSize: st?.toolbarFontSize == null ? 18 : 16,
+              collapsed: st?.compactModelGlyph == true ||
+                  (st?.toolbarFontSize != null && _focused),
+              collapsedColor: st?.toolbarDimColor,
+              // Two levels: providers first, then that provider's models under
+              // a back row. "Manage models" stays pinned at the bottom of both.
+              drillDown: true,
+              footer: widget.onManageModels != null && manageLabel != null
+                  ? ReevOption(value: manageValue, label: manageLabel)
+                  : null,
+              sections: [
+                for (final p in catalog.providers)
+                  if (catalog.modelsOf(p.id).isNotEmpty)
+                    ReevOptionSection(
+                      label: multi ? prov(p.id) : null,
+                      options: [
+                        for (final m in catalog.modelsOf(p.id))
+                          ReevOption(
+                            value: '${m.providerId}|${m.id}',
+                            label: m.label,
+                          ),
+                      ],
+                    ),
+              ],
+              onSelected: (v) {
+                if (v == manageValue) {
+                  widget.onManageModels?.call();
+                } else {
+                  _pickModel(catalog, draftN,
+                      all.firstWhere((m) => '${m.providerId}|${m.id}' == v));
+                }
+              },
+            );
+          },
+        ),
+      if (sel == null && widget.onManageModels != null)
+        Builder(
+          builder: (ctx) {
+            final label = Localizations.of<ReevL10n>(ctx, ReevL10n)
+                    ?.chatToolbarModelManageModels ??
+                l.model;
+            return Semantics(
+              button: true,
+              label: label,
+              child: InkWell(
+                key: const ValueKey('composer.manageModels'),
+                borderRadius: ctx.shape.lgRadius,
+                onTap: widget.onManageModels,
+                child: Container(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  padding: const EdgeInsetsDirectional.symmetric(horizontal: 8),
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Flexible(
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ctx.typography.sm.copyWith(
+                            color: widget.cardStyle?.toolbarTextColor ??
+                                ctx.colors.foreground,
+                            fontSize: widget.cardStyle?.toolbarFontSize),
+                      ),
+                    ),
+                    if (widget.cardStyle != null)
+                      Icon(Icons.expand_more,
+                          size: 16,
+                          color: widget.cardStyle?.toolbarDimColor ??
+                              ctx.colors.foregroundSubtle),
+                  ]),
+                ),
+              ),
+            );
+          },
+        ),
+      if (sel != null)
+        Builder(
+          builder: (_) {
+            final m = catalog
+                .modelsOf(sel.providerId)
+                .firstWhere((m) => m.id == sel.modelId);
+            // Own pill beside the model pill, also on the home card (the
+            // reference's separate effort control).
+            if (m.thoughtLevels.isEmpty) {
+              return const SizedBox.shrink();
+            }
+            final cs = widget.cardStyle;
+            return ComposerPillMenu<int?>(
+              semanticLabel: l.thought,
+              selected: sel.thoughtIndex,
+              // No level chosen yet: the pill says so instead of pretending the
+              // first level is picked (reference currentValue "").
+              triggerLabel: sel.thoughtIndex == null ? l.chooseLevel : null,
+              labelStyle: cs?.toolbarFontSize == null
+                  ? null
+                  : Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      fontSize: cs!.toolbarFontSize,
+                      color: cs.toolbarDimColor ?? cs.toolbarTextColor),
+              chevronSize: cs?.toolbarFontSize == null ? 18 : 16,
+              options: [
+                for (var i = 0; i < m.thoughtLevels.length; i++)
+                  ReevOption<int?>(value: i, label: m.thoughtLevels[i]),
+              ],
+              onSelected: (i) {
+                if (i == null) {
+                  return;
+                }
+                draftN.selectThought(sel, i);
+                if (_k.sessionId != null) {
+                  unawaited(commitModelConfig(ref, _k.sessionId!, m, thoughtIndex: i));
+                }
+              },
+            );
+          },
+        ),
+    ];
+    // One compact row: ring (fixed) | model (3) | thought (2); long names
+    // ellipsize inside their pill instead of wrapping to a second row.
+    final toolbar = <Widget>[
+      if (widget.cardStyle?.compactModelGlyph == true)
+        // Old-app conversation toolbar: [shield] ...... [ring] [cube|bar].
+        Row(
+          children: [
+            if (widget.accessControl != null) widget.accessControl!,
+            Expanded(
+              child: Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    for (final w in items)
+                      if (!(w is SizedBox && w.width == 0 && w.height == 0)) w,
+                  ]),
+                ),
+              ),
+            ),
+          ],
+        )
+      else if (widget.cardStyle?.toolbarFontSize != null)
+        Row(
+          children: [
+            if (widget.accessControl != null) widget.accessControl!,
+            Expanded(
+              child: Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  for (var i = 0; i < items.length; i++)
+                    if (items[i] is! SizedBox)
+                      // Flexible: on a narrow phone (320-360dp, large text) the
+                      // chips share what the toolbar has left and ellipsize,
+                      // instead of overflowing past the send button.
+                      // The context ring (items[0]) keeps its size; only the
+                      // model / thought pills give way.
+                      if (i == 0)
+                        ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 220),
+                            child: items[i])
+                      else if (i == 1)
+                        // The model name is the chip that ellipsizes.
+                        Flexible(
+                          child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 220),
+                              child: items[i]),
+                        )
+                      else
+                        // The thought chip keeps its natural width (user
+                        // ruling): a chosen level, or "Choose level", is never
+                        // cut off while the model name has room to shorten.
+                        // Capped so a very long level name cannot push the row
+                        // past the send button.
+                        ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 220),
+                            child: items[i]),
+                ]),
+              ),
+            ),
+          ],
+        )
+      else
+      Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (widget.accessControl != null) widget.accessControl!,
+          items[0],
+          for (var i = 1; i < items.length; i++)
+            if (items[i] is! SizedBox)
+              // Model name ellipsizes (flex 3); the thought chip keeps its
+              // natural width so its label is never cut off (user ruling).
+              i == 1
+                  ? Flexible(flex: 3, child: items[i])
+                  : ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 220),
+                      child: items[i]),
+        ],
+      ),
+    ];
+
+    // Attachments live OUTSIDE/above the composer card in one horizontal
+    // strip (user ruling): the composer itself keeps its natural size.
+    final tooLargeText =
+        Localizations.of<ReevL10n>(context, ReevL10n)
+                ?.composerAttachmentTooLarge ??
+            'File is too large. The limit is 20 MB.';
+    final anyTooLarge = uploads.any((u) =>
+        u.status == UploadStatus.failed && u.errorKind == 'tooLarge');
+    final strip = uploads.isEmpty
+        ? null
+        : ReevAttachmentStrip(
+            compact: true,
+            removeLabelFor: l.remove,
+            failedLabelFor: (name) =>
+                uploads.any((u) => u.name == name && u.errorKind == 'tooLarge')
+                    ? '$name, $tooLargeText'
+                    : l.failed(name),
+            onRemove: (a) => flow.removeAttachment(a.id),
+            attachments: [
+              for (final u in uploads)
+                ReevAttachment(
+                  id: u.id,
+                  name: u.name,
+                  isImage: RegExp(
+                    r'\.(png|jpe?g|gif|webp)$',
+                    caseSensitive: false,
+                  ).hasMatch(u.name),
+                  uploading:
+                      u.status == UploadStatus.queued ||
+                      u.status == UploadStatus.uploading,
+                  failed: u.status == UploadStatus.failed,
+                ),
+            ],
+          );
+
+    final showStop = flow.showStop;
+    final l10n = Localizations.of<ReevL10n>(context, ReevL10n);
+    final composer = ReevComposer(
+      controller: _c,
+      focusNode: _focus,
+      hint: (flow.session.canStop && l.queueHint != null) ? l.queueHint! : l.hint,
+      sendLabel: l.send,
+      stopLabel: l.stop,
+      attachLabel: l.attach,
+      running: showStop,
+      onSend: flow.canSend
+          ? () => unawaited(flow
+              .submit(text: serializeComposerMarkdown(_c))
+              .then((r) {
+            if (r == SubmitResult.sent) {
+              // Adopt the canonical session id when the hub promoted a
+              // draft (else the opened task keeps the draft id and
+              // stop/mailbox commands 404 engine-side).
+              final key = widget.composerKey.sessionId;
+              final resolved = ref.read(composerFlowProvider(_k)).createdSessionId ??
+                  (key == null
+                      ? null
+                      : resolveSessionId(ref.read(sessionIdAliasesProvider), key));
+              widget.onSent?.call(resolved);
+            }
+          }))
+          : null,
+      onStop: showStop ? () => unawaited(flow.stop()) : null,
+      // "+" opens the ADD action menu (original ChatPromptActionMenu);
+      // the menu's Attachments row calls widget.onAttach.
+      onAttach: _toggleActionMenu,
+      suggestionsFor: _src.suggestionsFor,
+      toolbar: toolbar,
+      header: widget.header,
+      cardStyle: widget.cardStyle,
+      sending: flowState.submitting,
+      // Trigger hints + search note under the suggestion popup (original
+      // composer shortcuts row), from the canonical l10n catalog. English
+      // literals stand in when no ReevL10n delegate is above (bare tests).
+      footerHints: [
+        ReevSuggestionHint(
+            trigger: '@',
+            label: l10n?.chatComposerContextShortcut ?? 'Add context'),
+        ReevSuggestionHint(
+            trigger: '/',
+            label: l10n?.chatComposerCapabilityShortcut ??
+                'Choose capabilities'),
+        ReevSuggestionHint(
+            trigger: r'$',
+            label: l10n?.chatComposerSkillShortcut ?? 'Choose skills'),
+      ],
+      footerNote:
+          l10n?.chatComposerContextSearchHint ??
+              'Type to search plugins, files, and chats',
+    );
+
+    final anchored = KeyedSubtree(key: _anchorKey, child: composer);
+    return CallbackShortcuts(
+      bindings: {
+        // Esc stops generation (not while a dialog/suggestion owns Escape).
+        const SingleActivator(LogicalKeyboardKey.escape): () {
+          if (flow.showStop && ModalRoute.of(context)?.isCurrent != false)
+            unawaited(flow.stop());
+        },
+      },
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (flowState.held != null)
+            _Held(
+              l: l,
+              flow: flow,
+              markdown: () => serializeComposerMarkdown(_c),
+            ),
+          if (flowState.error != null)
+            Padding(
+              padding: const EdgeInsetsDirectional.only(bottom: ReevSpacing.s2),
+              child: Text(
+                sendErrorText(l, flowState.error, flowState.errorDetail),
+                key: const ValueKey('composer-error'),
+                style: context.typography.sm.copyWith(
+                  color: context.colors.destructive,
+                ),
+              ),
+            ),
+          if (anyTooLarge)
+            Padding(
+              padding: const EdgeInsetsDirectional.only(bottom: ReevSpacing.s2),
+              child: Text(
+                tooLargeText,
+                key: const ValueKey('composer-attachment-too-large'),
+                style: context.typography.sm.copyWith(
+                  color: context.colors.destructive,
+                ),
+              ),
+            ),
+          if (strip != null)
+            Padding(
+              padding: const EdgeInsetsDirectional.only(bottom: ReevSpacing.s2),
+              child: strip,
+            ),
+          anchored,
+        ],
+      ),
+    );
+  }
+}
+
+class _Held extends StatelessWidget {
+  const _Held({required this.l, required this.flow, required this.markdown});
+  final ComposerLabels l;
+  final String Function() markdown;
+  final ComposerFlow flow;
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      key: const ValueKey('composer-held'),
+      padding: const EdgeInsetsDirectional.only(bottom: ReevSpacing.s2),
+      child: ReevFakeGlass(
+        borderRadius: context.shape.xlRadius,
+        padding: const EdgeInsetsDirectional.all(ReevSpacing.s3),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              l.heldTitle,
+              style: context.typography.sm.copyWith(
+                color: context.colors.foreground,
+              ),
+            ),
+            const SizedBox(height: ReevSpacing.s2),
+            Wrap(
+              spacing: ReevSpacing.s2,
+              runSpacing: ReevSpacing.s2,
+              children: [
+                ReevButton(
+                  label: l.heldClear,
+                  variant: ReevButtonVariant.destructive,
+                  onPressed: () => unawaited(
+                    flow.confirmHeld(
+                      HeldDisposition.clearQueueAndSend,
+                      text: markdown(),
+                    ),
+                  ),
+                ),
+                ReevButton(
+                  label: l.heldKeep,
+                  variant: ReevButtonVariant.secondary,
+                  onPressed: () => unawaited(
+                    flow.confirmHeld(
+                      HeldDisposition.keepQueueAndSend,
+                      text: markdown(),
+                    ),
+                  ),
+                ),
+                ReevButton(
+                  label: l.heldCancel,
+                  variant: ReevButtonVariant.ghost,
+                  onPressed: flow.dismissHeld,
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

@@ -1,0 +1,8 @@
+.gradle/
+local.properties
+build/
+.dart_tool/
+target/
+jniLibs/
+packages/*/test/failures/
+app/test/failures/
